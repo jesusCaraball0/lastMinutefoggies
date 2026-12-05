@@ -546,3 +546,22 @@ One loss analyzed (batch 1, ply 16, e5f6): in 9 of 10 possible states SF14
 scores exf6 at +8.4 to +9.8 pawns (depth 8); in the tenth (queen on e7) it
 loses the king. The resolve solve took that gamble; it is not an evaluation
 error.
+
+Results (flat 5 s per move, games that finished normally):
+
+| Batch | Opponent | W-D-L | Notes |
+| --- | --- | --- | --- |
+| 1 | Misty v1.6 (current tree) | 3-0-1 | before fixes 2-4; 1 Misty crash, 2 runs voided by a rebuild |
+| 2-3 | Misty v1.6 (current tree) | 3-0-0 | 4 Misty crashes |
+| 4 | Misty v1.6 at 9790a19 | 2-0-0 | 2 Obscuro forfeits on belief overflow (before fix 4) |
+| 5 | Misty v1.6 at 9790a19 | 9-1-2 | 79.2%, 95% CI [0.59, 0.99], no failures |
+| random1 | uniform random mover, Obscuro at 1 s | 10-0-0 | wins in 13-35 plies (paper: 1000/1000) |
+
+ZS21, the paper's AI opponent (85.1% for Obscuro), has no public code, so that
+match cannot be replicated. Batch 5 against Misty is in the same range.
+
+Solve-only phase: expansion stopping at 60% instead of 90% of the budget was
+measured on 134 positions replayed from batch 5 (Obscuro's side, game moves
+forced, chosen move scored by SF14 depth 12 on the true board): mean loss 107
+against 121 cp, paired difference -14 +/- 16 cp, same blunder count (21).
+Within noise; the default stays at 90% (`OBSCURO_EXPAND_FRACTION`).

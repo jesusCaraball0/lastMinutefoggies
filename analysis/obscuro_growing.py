@@ -62,6 +62,44 @@ class Expansion:
             raise ValueError('Expansion needs distinct action/history children')
 
 
+def _child_histories(record, perspective):
+    """All referee children of one validated history, in sorted UCI order.
+
+    Equivalent to calling _advance_history per action, but parses the parent
+    once and uses the belief module's verified bitboard observation/placement
+    helpers instead of re-parsing every child FEN ~4 times. Returns
+    (action, child_record, child_board, outcome) tuples; outcome includes the
+    child's full repetition history exactly as ChessExpander checked before.
+    """
+    from referee import fow_moves, outcome, position_key
+    from analysis.obscuro_chess_game import _GAME_OVER
+    from analysis.obscuro_state_belief import _state_observation, _board_fen, _successor_record
+    parent = record.board()
+    actor = 0 if parent.turn == perspective else 1
+    counts = Counter(record.positions)
+    colors = (perspective, not perspective)
+    out = []
+    for move in sorted(fow_moves(parent), key=lambda m: m.uci()):
+        action = move.uci()
+        board = parent.copy(stack=False)
+        board.push(move)
+        private = list(record.private)
+        private[actor] = private[actor].act(action)
+        for player in (0, 1):
+            private[player] = private[player].observe(_state_observation(board, colors[player]))
+        placement = _board_fen(board)
+        key = position_key(board, board_fen=placement)
+        counts[key] += 1
+        result = outcome(board, counts, key=key)
+        counts[key] -= 1
+        if result is not None:
+            private = [p if p.events[-1].value == _GAME_OVER else p.observe(_GAME_OVER) for p in private]
+        child = _successor_record(record.history + '/' + action, board.fen(en_passant='fen'),
+                                  tuple(private), record.positions + (key,))
+        out.append((action, child, board, result))
+    return out
+
+
 class ChessExpander:
     """All legal children of ONE chess history, with one parent MultiPV call."""
     def __init__(self, records, evaluator, perspective):
@@ -71,22 +109,20 @@ class ChessExpander:
         self.evaluator, self.perspective = evaluator, perspective
 
     def __call__(self, history):
-        from referee import fow_moves, outcome
+        from referee import outcome
         record = self.records[history]
         _validate_history(record, self.perspective)
         board = record.board()
         if outcome(board, Counter(record.positions)) is not None:
             raise ValueError('Cannot expand a referee-terminal history')
-        actions = tuple(sorted(m.uci() for m in fow_moves(board)))
+        expanded = _child_histories(record, self.perspective)
+        actions = tuple(a for a, *_ in expanded)
         batch = getattr(self.evaluator, 'children', None)
         values = batch(board.copy(stack=False), self.perspective) if callable(batch) else None
         if values is not None and set(values) != set(actions):
             raise ValueError('Parent evaluator must cover every FoW-legal action')
         children, records = [], {}
-        for action in actions:
-            child = _advance_history(record, action, self.perspective)
-            next_board = child.board()
-            result = outcome(next_board, Counter(child.positions))
+        for action, child, next_board, result in expanded:
             if result is not None:
                 value = Fraction(0) if result[0] == '1/2-1/2' else Fraction(
                     1 if (result[0] == '1-0') == self.perspective else -1)

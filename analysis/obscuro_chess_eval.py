@@ -27,7 +27,7 @@ class ChessEvaluator:
         self.path = Path(path).resolve()
         self.fallback = fallback
         self._eval = StockfishLeafEval(path=str(self.path), tanh_scale_cp=600.0,
-                                      threads=1, use_lean=False)
+                                      threads=1, use_lean=True)
         self.name = self._eval._engine.id.get('name', '')
         if not (self.name == 'Stockfish 14' or self.name.startswith('Stockfish 14 ')):
             self.close()
@@ -117,7 +117,7 @@ class ChessEvaluator:
     def identity(self):
         return dict(name=self.name, binary_sha256=self.binary_sha256,
                     network_sha256=self.network_sha256,
-                    normalization='tanh(cp/600)', depth=1, threads=1,
+                    normalization='tanh(cp/600)', depth=1, threads=1, uci_client='lean-faithful',
                     parent_multipv=True, fallback=self.fallback,
                     fallback_count=self.fallback_count, batch_count=self.batch_count,
                     castling_child_queries=self.castling_child_queries,

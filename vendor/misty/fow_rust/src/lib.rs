@@ -2726,6 +2726,13 @@ fn eq_eval(nodes: &[EqNode], infosets: &[EqInfoset], scope: Option<&FxHashSet<u3
 }
 
 impl EqEngine {
+    fn frozen_pass_inner(&mut self, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        let owners = self.validate_frozen(&root_ids, &root_weights)?;
+        let (values, contributions) = self.collect_pass(&root_ids, perspective_white, traverser_white, &root_weights);
+        eq_apply_frozen(&mut self.infosets, contributions, traverser_white, &owners);
+        Ok(values)
+    }
+
     fn seed_expansion_inner(
         &mut self,
         parent_id: u32,
@@ -3253,11 +3260,10 @@ impl EqEngine {
 
     /// One aggregate predictive RM+ traverser update. Values are from the frozen
     /// pre-update profile, in traverser POV; leaf storage remains perspective POV.
-    fn equilibrium_pass_frozen(&mut self, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
-        let owners = self.validate_frozen(&root_ids, &root_weights)?;
-        let (values, contributions) = self.collect_pass(&root_ids, perspective_white, traverser_white, &root_weights);
-        eq_apply_frozen(&mut self.infosets, contributions, traverser_white, &owners);
-        Ok(values)
+    fn equilibrium_pass_frozen(&mut self, py: Python<'_>, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        // Pure Rust data: release the GIL so expander threads can build and
+        // evaluate children (outside the shared FIFO lock) during the pass.
+        py.detach(|| self.frozen_pass_inner(root_ids, perspective_white, traverser_white, root_weights))
     }
 
     /// Alternating passes with explicitly supplied outside/chance reach for
@@ -3266,8 +3272,8 @@ impl EqEngine {
     fn equilibrium_pass_reach(&mut self, root_ids: Vec<u32>, perspective_white: bool, perspective_weights: Vec<f64>, opponent_weights: Vec<f64>) -> PyResult<()> {
         self.validate_frozen(&root_ids, &perspective_weights)?;
         self.validate_frozen(&root_ids, &opponent_weights)?;
-        self.equilibrium_pass_frozen(root_ids.clone(), perspective_white, perspective_white, perspective_weights)?;
-        self.equilibrium_pass_frozen(root_ids, perspective_white, !perspective_white, opponent_weights)?;
+        self.frozen_pass_inner(root_ids.clone(), perspective_white, perspective_white, perspective_weights)?;
+        self.frozen_pass_inner(root_ids, perspective_white, !perspective_white, opponent_weights)?;
         Ok(())
     }
 
@@ -3978,9 +3984,9 @@ impl EqEngine {
     /// As weighted, returning the perspective-pass frozen pre-update values.
     fn equilibrium_pass_weighted_values(&mut self, root_ids: Vec<u32>, perspective_white: bool, weights: Vec<f64>) -> PyResult<Vec<f64>> {
         self.validate_frozen(&root_ids, &weights)?;
-        let values = self.equilibrium_pass_frozen(root_ids.clone(), perspective_white, perspective_white, weights)?;
+        let values = self.frozen_pass_inner(root_ids.clone(), perspective_white, perspective_white, weights)?;
         let opponent = vec![1.0; root_ids.len()];
-        self.equilibrium_pass_frozen(root_ids, perspective_white, !perspective_white, opponent)?;
+        self.frozen_pass_inner(root_ids, perspective_white, !perspective_white, opponent)?;
         Ok(values)
     }
 
@@ -5222,7 +5228,7 @@ mod tests {
             e.link_children(root, vec![10, 11], vec![a, b]).unwrap();
             roots.push(root);
         }
-        e.equilibrium_pass_frozen(roots, true, true, vec![1.0, 1.0]).unwrap();
+        e.frozen_pass_inner(roots, true, true, vec![1.0, 1.0]).unwrap();
         assert_eq!(e.current_strategy(0, vec![10, 11]), vec![0.5, 0.5]);
         assert_eq!(e.last_regret_get(0, 10), 0.0);
         assert_eq!(e.last_regret_get(0, 11), 0.0);
@@ -5240,7 +5246,7 @@ mod tests {
             roots.push(root);
         }
         let chance = e.add_chance_node(vec![0.25, 0.75], roots).unwrap();
-        e.equilibrium_pass_frozen(vec![chance], true, true, vec![1.0]).unwrap();
+        e.frozen_pass_inner(vec![chance], true, true, vec![1.0]).unwrap();
         assert_eq!(e.last_regret_get(0, 10), -0.5);
         assert_eq!(e.last_regret_get(0, 11), 0.5);
         assert_eq!(e.current_strategy(0, vec![10, 11]), vec![0.0, 1.0]);

@@ -138,6 +138,9 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Baseline (local working copy snapshot) | 1,369 | 1,249 | 205 | 62 | 22.8 | 2.2 |
 | Fix 1: float hot path, exact receipt only at commit | 2,851 | 2,682 | 2,570 | 967 | 58.6 | 2.4 |
+| Fix 2: one-parse child construction with bitboard observations | 4,565 | 4,320 | 1,914 | 722 | 103.4 | 2.6 |
+| Fix 3: release the GIL during native solver passes | 5,088 | 4,801 | 1,232 | 642 | 115.4 | 2.8 |
+| Fix 4: Misty's byte-identical lean UCI client for SF14 | 5,893 | 5,620 | 891 | 396 | 139.4 | 4.0 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -150,3 +153,24 @@ the final native state, and `commit_recorded` applies the same purification
 rules as `commit_last` (top action, stable actions after half budget, at most 3
 under Maxmargin, mass to top, exact rational sampling). Algorithm unchanged;
 88 focused tests pass.
+
+**Fix 2.** `ChessExpander` called `_advance_history` per child, which re-parsed
+the parent FEN, regenerated its moves, and parsed each child FEN about four
+times (history validation, terminal evidence, outcome). `_child_histories`
+parses the parent once, pushes each move on a copy, and reuses the belief
+module's verified bitboard observation/placement helpers. A new randomized
+test (`analysis/test_obscuro_perf_equivalence.py`, >5,000 children over 24
+playouts, both colours) checks that every child's id, FEN, both private
+histories, repetition keys and outcome equal the reference `_advance_history`.
+
+**Fix 3.** `equilibrium_pass_frozen` now releases the GIL (`py.detach`), like
+Akshat's `equilibrium_pass_cf` already did. Expanders build and evaluate
+children outside the shared FIFO lock while the solver pass runs.
+
+**Fix 4.** `ChessEvaluator` pinned `use_lean=False`, so every MultiPV call went
+through python-chess's asyncio engine and full PV parsing. Misty's
+`_FaithfulUCIClient` mirrors python-chess's exact command stream (upstream
+byte-parity gate). I rechecked it here: 800 MultiPV parent evaluations along 20
+random games gave identical results from both clients. The lean client now
+reports `id name` (for the SF14 identity check) and supports `configure` (for
+the pinned `EvalFile`). Telemetry identity records `uci_client`.

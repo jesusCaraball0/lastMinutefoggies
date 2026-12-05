@@ -475,7 +475,16 @@ class _FaithfulUCIClient:
         # it, so a deeper leaf (e.g. the paper's depth 11) stays deterministic
         # instead of being cut off by wall-clock time.
         self._leaf_movetime = int(os.environ.get("FOW_SF_LEAF_MOVETIME", "500"))
-        self._send("uci"); self._wait("uciok")
+        self._send("uci")
+        self.id = {}
+        for line in self.p.stdout:
+            parts = line.split()
+            if parts[:2] == ["id", "name"]:
+                self.id["name"] = line.strip()[len("id name "):]
+            if parts and parts[0] == "uciok":
+                break
+        else:
+            raise chess.engine.EngineTerminatedError("stockfish closed before 'uciok'")
         # python-chess SimpleEngine.configure sends these (Hash != SF default 16 →
         # sent; Threads == default 1 → python-chess dedupes, but a redundant
         # Threads=1 is a no-op so we send both harmlessly). Engine state is identical.
@@ -562,6 +571,12 @@ class _FaithfulUCIClient:
         self._send(self._position_line(fen))
         per_mpv = self._go_read()
         return {mv: (kind, val) for (mv, kind, val) in per_mpv.values() if mv is not None}
+
+    def configure(self, options: dict) -> None:
+        """Mirror SimpleEngine.configure for the options used by callers."""
+        for name, value in options.items():
+            self._send(f"setoption name {name} value {value}")
+        self._send("isready"); self._wait("readyok")
 
     def quit(self) -> None:
         self.close()

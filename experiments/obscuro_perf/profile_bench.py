@@ -28,6 +28,8 @@ try:
     pr.disable()
     pr.dump_stats('/tmp/obscuro_profile.out')
     print('belief', len(b.histories), 'nodes', r.model_nodes, 'iters', r.iterations)
+    ws = s.last_search_status.get('worker_status') or {}
+    print('workers', {k: ws.get(k) for k in ('attempts','select_none','duplicates','evaluations','publications')})
     pstats.Stats(pr).sort_stats('tottime').print_stats(a.top)
     pstats.Stats(pr).sort_stats('cumtime').print_stats(a.top)
 finally:

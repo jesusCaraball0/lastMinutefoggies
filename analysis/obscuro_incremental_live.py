@@ -12,6 +12,7 @@ import hashlib
 import json
 import random
 import os
+import sys
 import time
 
 from analysis.obscuro_resolve import UndefinedBlueprintValue
@@ -215,12 +216,19 @@ class IncrementalChessSession:
             with pool.lock if pool is not None else nullcontext():
                 native.step(receipt=False)
                 if shared is not None:
-                    root = native.current_policy_float()[root_key]
+                    root = native.policy_float_at(root_key)
                     timed.append(RecordedStep(Fraction(time.monotonic_ns()-started, 10**9),
                                               frozenset(a for a, p in root.items() if p > 0)))
             if pool is not None:
                 pool.notify_solver()
 
+        # With the solver owning the tree, the solver thread drops the GIL in
+        # every native pass; a shorter switch interval lets it reacquire the
+        # GIL sooner instead of waiting behind expander Python (default 5 ms).
+        switch = os.environ.get('OBSCURO_SWITCH_INTERVAL')
+        previous_switch = sys.getswitchinterval()
+        if pool is not None and switch:
+            sys.setswitchinterval(float(switch))
         with pool if pool is not None else nullcontext():
             try:
                 for i in range(iterations):
@@ -243,6 +251,7 @@ class IncrementalChessSession:
                 # In-flight evaluation may have published after the last pass.
                 # Finish with a coherent solver iterate on the final fixed tree.
                 solve_once()
+        sys.setswitchinterval(previous_switch)
         if pool is not None:
             resource_limited = bool(worker_status['node_limit'])
         loop_seconds = (time.monotonic_ns()-started)/10**9

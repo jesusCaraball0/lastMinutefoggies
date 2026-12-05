@@ -289,3 +289,87 @@ class ZeroReachRetentionFallback(unittest.TestCase):
         self.assertIn('zero counterfactual reach', session.retention_reset)
         self.assertGreater(session.last_search_status['sampled_roots'], 0)
         self.assertIn(r.move, [m.uci() for m in fow_moves(board)])
+
+
+def _fen_of(b):
+    import chess
+    ep = chess.SQUARE_NAMES[b.ep_square] if b.ep_square is not None else '-'
+    return '%s %s %s %s %d %d' % (b.board_fen(), 'w' if b.turn else 'b', b.castling_xfen(),
+                                  ep, b.halfmove_clock, b.fullmove_number)
+
+
+def _random_fow_fens(seed, games, max_plies):
+    """(fen, child fens) along random FoW playouts, biased toward castling."""
+    from referee import FowBoard, fow_moves
+    rng, out = random.Random(seed), []
+    for _ in range(games):
+        b = FowBoard()
+        for _ in range(rng.randrange(1, max_plies)):
+            moves = fow_moves(b)
+            k = b.king(not b.turn)
+            if not moves or k is None or b.is_attacked_by(b.turn, k):
+                break
+            children = []
+            for m in moves:
+                c = b.copy(stack=False)
+                c.push(m)
+                children.append(_fen_of(c))
+            out.append((_fen_of(b), children))
+            special = [m for m in moves if b.is_castling(m)]
+            nxt = FowBoard(_fen_of(b))
+            nxt.push(rng.choice(special if special and rng.random() < .3 else moves))
+            b = nxt
+    return out
+
+
+def test_native_validity_matches_python_chess():
+    import fow_rust
+    from referee import FowBoard
+    checked = invalid = 0
+    for fen, children in _random_fow_fens(11, 60, 100):
+        for f in [fen] + children:
+            expected = FowBoard(f).is_valid()
+            assert fow_rust.python_chess_is_valid(f) == expected, f
+            checked += 1
+            invalid += not expected
+    assert checked > 5000 and invalid > 100
+
+
+def test_native_sf_evaluator_matches_python_evaluator():
+    import os
+    import pytest
+    import fow_rust
+    from collections import Counter
+    from referee import FowBoard, fow_moves, outcome
+    from analysis.obscuro_chess_eval import ChessEvaluator
+    path = os.environ.get('FOW_STOCKFISH')
+    if not path:
+        pytest.skip('FOW_STOCKFISH not set')
+    py = ChessEvaluator(path, fallback='material')
+    rs = fow_rust.ObscuroSfEvaluator(path, str(py.network), True)
+    try:
+        assert rs.name() == py.name
+        rng, compared = random.Random(3), 0
+        for fen, _ in _random_fow_fens(4, 25, 80)[:150]:
+            parent = FowBoard(fen)
+            if outcome(parent, Counter()) is not None:
+                continue
+            side = parent.turn if rng.random() < .5 else not parent.turn
+            kids = []
+            for m in sorted(fow_moves(parent), key=lambda m: m.uci()):
+                c = parent.copy(stack=False)
+                c.push(m)
+                if outcome(c, Counter()) is None:
+                    kids.append((m.uci(), _fen_of(c)))
+            if not kids:
+                continue
+            expected = py.children_for(parent.copy(stack=False), side, [(u, FowBoard(f)) for u, f in kids])
+            got = rs.children_for(fen, side, kids)
+            assert [float(expected[u]) for u, _ in kids] == got, fen
+            compared += len(kids)
+            if rng.random() < .2:
+                assert float(py(parent, side)) == rs.value(fen, side), fen
+        assert compared > 2000
+    finally:
+        py.close()
+        rs.close()

@@ -14,6 +14,7 @@ use dashmap::DashSet;
 
 use pyo3::prelude::*;
 mod obscuro_children;
+mod obscuro_sf;
 use rayon::prelude::*;
 
 mod course_belief;
@@ -5239,6 +5240,8 @@ use xiangqi::*;
 fn fow_rust(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ping, m)?)?;
     m.add_function(wrap_pyfunction!(obscuro_children::obscuro_children, m)?)?;
+    m.add_class::<obscuro_sf::ObscuroSfEvaluator>()?;
+    m.add_function(wrap_pyfunction!(obscuro_sf::python_chess_is_valid, m)?)?;
     m.add_function(wrap_pyfunction!(mt_res53_check, m)?)?;
     m.add_class::<EqEngine>()?;
     m.add_class::<PEnumState>()?;

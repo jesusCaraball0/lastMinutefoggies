@@ -379,3 +379,24 @@ per 5 s move. That is roughly 35,000 expansions in 5 s on two threads, or
 about 0.3 ms per expansion including the evaluator, against about 8 ms here
 (roughly half of it the UCI round trip). Parity therefore needs a native
 shared tree (no GIL) and an in-process evaluator.
+
+## Rust search tree (in progress)
+
+Plan: (1) a native SF14 client and child valuation with the Python
+evaluator's exact semantics; (2) the growing tree in Rust (topology, New
+marking, infoset hashing, C.4 selection, root Resolve/Maxmargin optimizers,
+solver step on the existing PCFR+ pass); (3) a native search loop with one
+solver and two expander threads and no GIL, with Python rebuilding its audit
+structures from an expansion log; (4) differential tests, benchmark, then the
+default with a switch back to the Python path.
+
+**Phase 1 done: `fow_rust.ObscuroSfEvaluator`.** It mirrors
+`ChessEvaluator.children_for` / `__call__` on Misty's lean UCI client: the
+same command stream (so SF14's transposition table evolves identically for the
+same query order), the same score parse and tanh(cp/600) transform with mate
+mapping, the FoW castling-child re-query, the material fallback, and the
+children/eval caches. python-chess `Board.is_valid()` is ported
+(`fow_rust.python_chess_is_valid`). Ad hoc checks: identical values on 11,402
+children from 400 random FoW positions (plus root values), and identical
+validity on 1,058,417 positions, 273,299 of them invalid. Both checks are now
+in the test suite at a smaller size.

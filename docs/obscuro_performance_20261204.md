@@ -1,0 +1,120 @@
+# Obscuro paper-configured performance check — December 4, 2026
+
+The check is delivered. The combined implementation runs the requested configuration
+without observed worker, evaluator or resource failures, but its search throughput
+is far below the paper's published measurements. Algorithmic mechanisms being
+connected does not establish computational or playing-strength parity.
+
+## Configuration and sample
+
+- Stockfish14, pinned NNUE, parent depth-one MultiPV, tanh(cp/600), exact referee
+  terminals; strict evaluator with no material fallback. Surviving FoW-only
+  castling retains the documented extra SF query adaptation.
+- 256-root supplementation target, uncapped exact feasible-state enumeration,
+  one solver plus two expanders, persistent evaluators, nominal 5-second search.
+- Explicit two-million-node memory safeguard; not reached in any decision.
+- Three sequential live games against uniform random, 19 engine decisions total.
+  Five decisions had beliefs of at least 256 positions and used exactly 256
+  current search roots. Smaller beliefs legitimately used fewer roots.
+- White seed50 / random100: win after 10 plies, 26.101seconds wall.
+  Black seed51 / random101: win after 9 plies, 20.862seconds wall.
+  White seed54 / random104: stopped at the declared 20-ply performance cap,
+  53.368seconds wall. This capped draw is not a natural game completion.
+- Referee clocks 1800+5 prevent shrinking the requested search budget. First two
+  games had a 40-ply safety cap. These games are performance cases, not a strength
+  or balanced-baseline comparison.
+
+Host: macOS-26.6.2-arm64-arm-64bit-Mach-O, 10 logical CPUs, Python3.13.12.
+The sandbox did not expose the CPU model/physical-memory sysctl; those are not
+invented. Native extension SHA256: `413923c62de7f28824feefad39faaf3d6cfcb635155b98b03a35e89fb4a008a8`.
+Git base `6a65ea086975184f14caf2fa26a526f789c6e392` plus uncommitted source hashes in settings.json.
+All games ran sequentially to avoid competing benchmark actors.
+
+## Measurements
+
+Means are per engine decision unless explicitly labeled maximum.
+
+| Metric | All 19 decisions | Five decisions with 256 roots |
+| --- | ---: | ---: |
+| Feasible positions | 374.9 | 1363.4 |
+| Belief update time, seconds | 0.077 | 0.203 |
+| Subgame/root setup, seconds | 0.085 | 0.187 |
+| Budgeted phase incl setup, seconds | 5.004 | 5.008 |
+| Active loop excluding setup, seconds | 4.920 | 4.821 |
+| Post-search commit/accounting, seconds | 0.123 | 0.117 |
+| choose() wall time, seconds | 5.127 | 5.125 |
+| Search tree nodes | 1860.8 | 1963.4 |
+| Expanded acting infosets | 19.84 | 6.20 |
+| Carried nodes | 145.3 | 56.4 |
+| Carried acting infosets | 1.26 | 0.40 |
+| Maximum depth per decision, mean | 6.26 | 2.40 |
+| Mean leaf depth per decision, mean | 2.50 | 0.97 |
+| Completed solver passes | 845.1 | 111.8 |
+| Published worker expansions | 49.2 | 40.6 |
+| Maximum actor peak RSS, MiB | 231.7 | 201.7 |
+
+No worker errors, evaluator fallbacks or node-limit hits occurred. choose() ranged
+5.078–5.264seconds. Its nominal
+five-second window includes root construction; the active solver/expander loop
+therefore averaged 4.920seconds. Final publications/passes and immutable blueprint
+capture/commit account for additional time. This is not a hard five-second
+end-to-end turn limit. Belief enumeration is measured outside that window, as
+specified in Appendix D footnote20.
+
+Depth is explicitly the number of edges below each retained/supplemented frontier
+root; both maximum and mean leaf depth are shown. Acting infosets count distinct
+expanded player/infoset pairs, excluding unexpanded boundary placeholders. These
+definitions are not assumed identical to unspecified paper instrumentation.
+RSS is the bot process lifetime high-water mark, including Python/native tree
+and belief memory, **excluding external Stockfish processes**. It is not an
+instantaneous sum for the whole process family.
+
+## Interpretation and next work
+
+Appendix D reports 1,070,552 nodes, 14,404 infosets, 181,421 carried nodes,
+3,162 carried infosets and 10.7-plies average search depth, over 1,000 games.
+Our small mostly opening sample, random opponents and ARM hardware differ, so
+these are reference values, not directly comparable speed ratios or thresholds.
+Nevertheless, five real 256-root decisions produced only about 1,963 nodes and
+maximum depths 2–3. The practical throughput gap is substantial and should not
+be described as merely an established hardware difference.
+
+One extra five-second cold-start diagnostic used the game3 ply14 private
+transcript. It is excluded from all averages. The single-worker profile points
+to Python work around the native solver: expansion selection/conditional-value
+traversal, full child-history/FEN construction, rational policy conversion and
+snapshot/controller rebinding. Example cumulative times in the profiled run:
+expand_next 2.72s, solve_once 1.95s, _conditional 1.08s, _advance_history 0.91s,
+_simplex 0.72s and snapshot 0.64s. These calls are nested; times must not be added
+or treated as an unprofiled three-worker CPU breakdown. The threaded diagnostic
+also has non-additive/interleaved totals and is not used for CPU percentages.
+
+The next useful optimization is to remove repeated Python reconstruction and
+exact-rational bookkeeping from the live search hot path while keeping the
+independent rational oracle for correctness tests. Reuse cached/native policy
+and value buffers and publish immutable audit snapshots at necessary boundaries.
+Then repeat this same small check and run the short balanced Misty comparison.
+No new algorithm, full ablation campaign or matching the published win rate is
+required to close the measurement task.
+
+## Evidence and rerun
+
+Raw settings, source/binary hashes, private-wire telemetry, full referee replays,
+per-decision JSON and profiles:
+`out/experiments/obscuro-performance-20261204/`.
+
+After activating the rebuilt runtime, set PYTHONPATH to vendor/misty/src and the
+repo root, FOW_REQUIRE_RUST=1 and FOW_STOCKFISH to pinned SF14. For the256-root
+case, run:
+
+```sh
+python referee.py --trusted-local \
+  --white 'python -u bots/misty/arena.py --profile obscuro-repro --budget 5 --belief-cap exact --seed 54 --telemetry out/perf/game3-engine.jsonl' \
+  --black 'python -u uniform_random.py --seed 104' \
+  --base-time 1800 --increment 5 --max-plies 20 --output out/perf/game3.json
+```
+
+The first two cases use seeds 50/100 White and 51/101 Black, with max-plies 40.
+Instrumentation-only changes were checked with the two existing focused live
+session tests; both passed. No Rust source changed and no rebuild or broad
+regression rerun was needed for this measurement.

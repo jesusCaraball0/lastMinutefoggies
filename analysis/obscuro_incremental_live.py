@@ -88,9 +88,15 @@ class IncrementalChessSession:
         # P is the exact set of possible COURSE STATES. Several historical paths
         # can reach one state; newly sampled perfect-information roots need one
         # representative. Retained histories are never deduplicated or capped.
-        pool = {}
-        for record in sorted(belief.histories, key=lambda h: h.history):
-            pool.setdefault(state_key(record), record)
+        if hasattr(belief, 'state_keys'):
+            # Exact-state transitions already computed unique canonical keys.
+            # Do not parse/re-key the entire feasible support before sampling
+            # only 256 roots; on large beliefs this consumed the search budget.
+            pool = dict(zip(belief.state_keys, belief.histories))
+        else:
+            pool = {}
+            for record in sorted(belief.histories, key=lambda h: h.history):
+                pool.setdefault(state_key(record), record)
         represented = {state_key(records[h]) for h in current}
         candidates = [pool[key] for key in sorted(pool) if key not in represented]
         need = max(0, min(self.min_roots, len(pool))-len(current))
@@ -136,6 +142,11 @@ class IncrementalChessSession:
         seed = self.seed+self.turn
         rng = random.Random(seed)
         partial, groups, current, records, sampled, possible = self._prepare(belief, rng)
+        retained = (set(partial.snapshot.forest.indexed_nodes) & set(self.saved.snapshot.forest.indexed_nodes)
+                    if self.saved is not None else set())
+        retained_infosets = {(0 if n.role == 'us' else 1, n.infosets[0 if n.role == 'us' else 1])
+                             for h, n in partial.snapshot.forest.indexed_nodes.items()
+                             if h in retained and n.role in ('us', 'opponent')}
         provider = ChessExpander(records, self.evaluator, belief.perspective)
         shared = None if not groups else SharedContinuation(partial.snapshot, groups)
         native = NativeGrowingSearch(partial if shared is None else shared,
@@ -144,6 +155,7 @@ class IncrementalChessSession:
         info = _infoset(0, belief.current_private)
         if not any(n.role == 'us' and n.infosets[0] == info for n in native.nodes.values()):
             native.expand_history(current[0], initial=True)
+        setup_seconds = (time.monotonic_ns()-started)/10**9
         controller, timed = None, []
         revision = -1
         resource_limited = False
@@ -202,6 +214,7 @@ class IncrementalChessSession:
                 solve_once()
         if pool is not None:
             resource_limited = bool(worker_status['node_limit'])
+        loop_seconds = (time.monotonic_ns()-started)/10**9
         final = native.snapshot()
         if shared is None:
             current_policy = receipt.policy[(0, info)]
@@ -245,7 +258,25 @@ class IncrementalChessSession:
         # Publish only after all semantic/legality checks succeed.
         self.saved, self.records, self.previous_value = final, dict(native.records), value
         self.turn += 1
+        # Measure the actual published tree once, after search; depth is edges
+        # below retained/supplemented frontier roots, not absolute game ply.
+        depths = []
+        stack = [(h, 0) for h in native.frontier]
+        while stack:
+            h, depth = stack.pop()
+            node = native.nodes[h]
+            if not node.edges:
+                depths.append(depth)
+            stack.extend((edge.child, depth+1) for edge in node.edges)
+        acting_infosets = {(0 if n.role == 'us' else 1, n.infosets[0 if n.role == 'us' else 1])
+                           for n in native.nodes.values() if n.role in ('us', 'opponent')}
         self.last_search_status = dict(sampled_roots=sampled, possible_states=possible,
+            setup_seconds=setup_seconds, loop_seconds_including_setup=loop_seconds,
+            post_search_seconds=(time.monotonic_ns()-started)/10**9-loop_seconds,
+            retained_nodes=len(retained), retained_acting_infosets=len(retained_infosets),
+            initial_frontier_roots=len(native.frontier), initial_current_roots=len(current),
+            acting_infosets=len(acting_infosets), max_frontier_depth=max(depths, default=0),
+            mean_leaf_frontier_depth=sum(depths)/len(depths) if depths else 0,
             search_resource_limited=resource_limited, workers=self.workers,
             worker_status=worker_status,
             previous_value_definition='raw previous continuation expectation conditional on entry',

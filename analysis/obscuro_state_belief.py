@@ -6,12 +6,114 @@ sampled search root explicitly assumes enemy perfect information (C.1). It is
 never substituted for an old retained search history or a Bayesian posterior.
 """
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from functools import lru_cache
 
 import chess
 from referee import fow_moves, observation, outcome, position_key
 from analysis.obscuro_chess_game import (ExactBelief, ChessHistory, ResourceLimit,
-    InconsistentObservation, _advance_history, _validate_history, _view, _positive_int)
+    InconsistentObservation, _terminal_evidence, _validate_history, _view, _positive_int)
+
+
+def _visible_mask(board, perspective):
+    """Referee move visibility using attack bitboards, without move objects."""
+    own = board.occupied_co[perspective]
+    pawns = board.pawns & own
+    visible = own
+    for sq in chess.scan_forward(own & ~board.pawns):
+        visible |= board.attacks_mask(sq)
+    if perspective:
+        single = (pawns << 8) & chess.BB_ALL & ~board.occupied
+        visible |= single | ((single & chess.BB_RANK_3) << 8 & ~board.occupied)
+        attacks = ((pawns & ~chess.BB_FILE_A) << 7) | ((pawns & ~chess.BB_FILE_H) << 9)
+    else:
+        single = (pawns >> 8) & ~board.occupied
+        visible |= single | ((single & chess.BB_RANK_6) >> 8 & ~board.occupied)
+        attacks = ((pawns & ~chess.BB_FILE_H) >> 7) | ((pawns & ~chess.BB_FILE_A) >> 9)
+    visible |= attacks & board.occupied_co[not perspective]
+    if perspective == board.turn:
+        for move in board.generate_pseudo_legal_ep():
+            visible |= chess.BB_SQUARES[move.to_square]
+            visible |= chess.BB_SQUARES[move.to_square - 8 if perspective else move.to_square + 8]
+    # A legal castle's destination is already visible along its rook's clear
+    # path. Its rook is already visible as an own piece, so no extra squares.
+    return visible
+
+
+def _state_observation(board, perspective):
+    visible = _visible_mask(board, perspective)
+    chars = ['?'] * 64
+    for sq in chess.scan_forward(visible):
+        chars[sq] = '-'
+    for color in (True, False):
+        for kind in chess.PIECE_TYPES:
+            symbol = chess.piece_symbol(kind)
+            if color:
+                symbol = symbol.upper()
+            for sq in chess.scan_forward(board.pieces_mask(kind, color) & visible):
+                chars[sq] = symbol
+    return ''.join(chars)
+
+
+@lru_cache(maxsize=8192)
+def _fen_rank(rank):
+    for length in range(8, 1, -1):
+        rank = rank.replace('1' * length, str(length))
+    return rank
+
+
+def _board_fen(board):
+    """Canonical placement without 64 repeated Python piece lookups."""
+    chars = ['1'] * 64
+    for color in (True, False):
+        for kind in chess.PIECE_TYPES:
+            symbol = chess.piece_symbol(kind)
+            if color:
+                symbol = symbol.upper()
+            for sq in chess.scan_forward(board.pieces_mask(kind, color)):
+                chars[sq] = symbol
+    return '/'.join(_fen_rank(''.join(chars[rank:rank+8])) for rank in range(56, -1, -8))
+
+
+def _successor_record(history, fen, private, positions):
+    """Internal canonical transition: its board/key were just checked in advance.
+
+    Avoid parsing the FEN back into a second board solely to verify the last
+    repetition key again. External ChessHistory construction stays validated.
+    """
+    record = object.__new__(ChessHistory)
+    object.__setattr__(record, 'history', history)
+    object.__setattr__(record, 'fen', fen)
+    object.__setattr__(record, 'private', private)
+    object.__setattr__(record, 'positions', positions)
+    return record
+
+
+def _observation_filter(view, perspective):
+    """Compare canonical visibility with bitboards before allocating histories."""
+    visible = empty = 0
+    pieces = {}
+    for sq, symbol in enumerate(view):
+        if symbol == '?':
+            continue
+        bit = chess.BB_SQUARES[sq]
+        visible |= bit
+        if symbol == '-':
+            empty |= bit
+        else:
+            piece = chess.Piece.from_symbol(symbol)
+            key = (piece.piece_type, piece.color)
+            pieces[key] = pieces.get(key, 0) | bit
+
+    def matches(board):
+        if board.occupied & empty:
+            return False
+        for (kind, color), mask in pieces.items():
+            if board.pieces_mask(kind, color) & mask != mask:
+                return False
+        return _visible_mask(board, perspective) == visible
+
+    return matches
 
 
 def relevant_positions(record):
@@ -36,27 +138,48 @@ def course_state_key(record):
 class ExactStateBelief:
     perspective: bool
     histories: tuple
-    max_states: int
+    max_states: int | None
     provenance: str = 'explicit-state-support'
 
     def __post_init__(self):
         object.__setattr__(self, 'histories', tuple(self.histories))
-        _positive_int(self.max_states, 'max_states')
+        if self.max_states is not None:
+            _positive_int(self.max_states, 'max_states')
         if (type(self.perspective) is not bool or not self.histories
-                or len(self.histories) > self.max_states
+                or (self.max_states is not None and len(self.histories) > self.max_states)
                 or any(not isinstance(h, ChessHistory) for h in self.histories)):
             raise ValueError('Complete state support needs typed representatives within its resource bound')
-        if len({course_state_key(h) for h in self.histories}) != len(self.histories):
+        keys = tuple(course_state_key(h) for h in self.histories)
+        if len(set(keys)) != len(self.histories):
             raise ValueError('Duplicate future-relevant states in projected belief')
+        object.__setattr__(self, 'state_keys', keys)
         if len({h.private[0] for h in self.histories}) != 1:
             raise ValueError('State support must share the actual complete private observation/action history')
         for h in self.histories:
             _validate_history(h, self.perspective)
 
     @classmethod
-    def initial(cls, perspective, *, max_states=100000):
+    def initial(cls, perspective, *, max_states=None):
         initial = ExactBelief.initial(perspective)
         return cls(perspective, initial.histories, max_states, 'enumerated-from-known-start')
+
+    def _filtered_successors(self, compatible):
+        """Publish the already validated transition, without re-enumeration.
+
+        advance starts with validated records, constructs canonical referee
+        observations, checks terminals, deduplicates and enforces the bound.
+        Re-running the public constructor here recomputed both observations
+        and parsed every FEN several times. External construction still uses
+        full __post_init__ validation.
+        """
+        result = object.__new__(ExactStateBelief)
+        object.__setattr__(result, 'perspective', self.perspective)
+        keys = tuple(sorted(compatible))
+        object.__setattr__(result, 'histories', tuple(compatible[k] for k in keys))
+        object.__setattr__(result, 'state_keys', keys)
+        object.__setattr__(result, 'max_states', self.max_states)
+        object.__setattr__(result, 'provenance', self.provenance)
+        return result
 
     @property
     def current_private(self):
@@ -85,9 +208,14 @@ class ExactStateBelief:
         if own and (not isinstance(own_action, str) or chess.Move.from_uci(own_action).uci() != own_action):
             raise ValueError('Canonical UCI own action required')
         compatible = {}
+        matches = _observation_filter(view, self.perspective)
+        our_private = self.current_private
+        if own:
+            our_private = our_private.act(own_action)
+        our_private = our_private.observe(view)
         for record in self.histories:
             board = record.board()
-            if outcome(board, Counter(record.positions)) is not None:
+            if outcome(board, Counter(record.positions), key=record.positions[-1]) is not None:
                 continue
             actions = sorted(m.uci() for m in fow_moves(board))
             if own:
@@ -95,20 +223,42 @@ class ExactStateBelief:
                     raise ValueError('Own executable action must be legal in every feasible state')
                 actions = (own_action,)
             for action in actions:
-                child = _advance_history(record, action, self.perspective)
-                next_board = child.board()
-                if observation(next_board, self.perspective) != view:
-                    continue
-                if ongoing and outcome(next_board, Counter(child.positions)) is not None:
-                    continue
-                child = replace(child, positions=relevant_positions(child))
-                key = course_state_key(child)
-                previous = compatible.get(key)
-                if previous is None or child.history < previous.history:
+                # Reject incompatible boards before computing BOTH players'
+                # full histories, FENs, repetition keys and terminal evidence.
+                # Already selected from fow_moves; push_uci would regenerate
+                # the entire legal set for every successor.
+                board.push(chess.Move.from_uci(action))
+                try:
+                    if not matches(board):
+                        continue
+                    placement = _board_fen(board)
+                    position = position_key(board, board_fen=placement)
+                    positions = (record.positions + (position,))[-(board.halfmove_clock+1):]
+                    positions = tuple(p for p in positions if p[2] == position[2])
+                    terminal = outcome(board, Counter(positions), key=position)
+                    if ongoing and terminal is not None:
+                        continue
+                    fen = ' '.join((placement, 'w' if board.turn else 'b',
+                                    board.castling_xfen(),
+                                    chess.square_name(board.ep_square) if board.ep_square is not None else '-',
+                                    str(board.halfmove_clock), str(board.fullmove_number)))
+                    key = (fen, tuple(sorted((repr(p), n) for p, n in Counter(positions).items())))
+                    history = record.history + '/' + action
+                    previous = compatible.get(key)
+                    if previous is not None and previous.history <= history:
+                        continue
+                    opponent = record.private[1]
+                    if not own:
+                        opponent = opponent.act(action)
+                    opponent = opponent.observe(_state_observation(board, not self.perspective))
+                    child = _successor_record(history, fen, (our_private, opponent), positions)
+                    if terminal is not None:
+                        child = _terminal_evidence(child)
                     compatible[key] = child
-                if len(compatible) > self.max_states:
-                    raise ResourceLimit('Exact feasible-state limit exceeded; no support truncation performed')
+                    if self.max_states is not None and len(compatible) > self.max_states:
+                        raise ResourceLimit('Exact feasible-state limit exceeded; no support truncation performed')
+                finally:
+                    board.pop()
         if not compatible:
             raise InconsistentObservation('No feasible state after private observation')
-        return ExactStateBelief(self.perspective,
-            tuple(compatible[k] for k in sorted(compatible)), self.max_states, self.provenance)
+        return self._filtered_successors(compatible)

@@ -36,7 +36,8 @@ def main(argv=None):
     p.add_argument('--search-seconds', type=float, default=5.0)
     p.add_argument('--workers', type=int, choices=(1, 3), default=3)
     p.add_argument('--max-histories', type=int, default=10000)
-    p.add_argument('--max-states', type=int, default=100000)
+    p.add_argument('--max-states', type=int, default=None,
+                   help='optional fail-fast state limit; default is uncapped exact enumeration')
     p.add_argument('--max-nodes', type=int, default=250000)
     p.add_argument('--telemetry', type=Path, required=True)
     args = p.parse_args(argv)
@@ -82,8 +83,12 @@ def main(argv=None):
                         initial = False
                     else:
                         own = (ply % 2 == 0) == side
+                        belief_started = time.monotonic()
                         belief = belief.advance(view, own_action=last_move if own else None)
                         ply += 1
+                        print(json.dumps(dict(kind='belief_update', ply=ply,
+                            elapsed_seconds=time.monotonic()-belief_started,
+                            states=len(belief.histories), own_transition=own)), file=log, flush=True)
                 pending.clear()
                 legal = candidates(tracker.current, side, tracker.rights,
                                    tracker.previous, apply_king_safety=False)[1]

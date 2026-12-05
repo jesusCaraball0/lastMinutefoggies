@@ -336,7 +336,15 @@ pub(crate) struct SfClient {
     depth: u32,
     movetime: u32,
     pub(crate) name: String,
+    /// Commands of the next query, written with its `go` in one write: each
+    /// pipe write wakes Stockfish, which is costly under gVisor.
+    pending: String,
 }
+
+/// Stockfish's MultiPV maximum. It searches min(MultiPV, legal root moves)
+/// lines, so a children query asks for every legal move with one fixed
+/// setting instead of re-sending the option whenever the move count changes.
+const MULTIPV_ALL: usize = 500;
 
 type PerMpv = HashMap<usize, (Option<String>, String, i64)>;
 
@@ -351,7 +359,7 @@ impl SfClient {
         let out = BufReader::with_capacity(1 << 16, child.stdout.take().unwrap());
         let depth = std::env::var("FOW_SF_LEAF_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         let movetime = std::env::var("FOW_SF_LEAF_MOVETIME").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
-        let mut c = SfClient { child, stdin, out, multipv: 1, depth, movetime, name: String::new() };
+        let mut c = SfClient { child, stdin, out, multipv: 1, depth, movetime, name: String::new(), pending: String::new() };
         c.send("uci")?;
         loop {
             let line = c.line()?;
@@ -394,19 +402,24 @@ impl SfClient {
             }
         }
     }
+    fn queue(&mut self, s: &str) {
+        self.pending.push_str(s);
+        self.pending.push('\n');
+    }
     fn set_multipv(&mut self, n: usize) -> Result<(), String> {
         if n != self.multipv {
-            self.send(&format!("setoption name MultiPV value {n}"))?;
+            self.queue(&format!("setoption name MultiPV value {n}"));
             self.multipv = n;
         }
         Ok(())
     }
     fn position(&mut self, fen: &str) -> Result<(), String> {
         if fen == STARTING_FEN {
-            self.send("position startpos")
+            self.queue("position startpos");
         } else {
-            self.send(&format!("position fen {fen}"))
+            self.queue(&format!("position fen {fen}"));
         }
+        Ok(())
     }
     fn go_read(&mut self) -> Result<PerMpv, String> {
         let cmd = if self.movetime > 0 {
@@ -414,7 +427,10 @@ impl SfClient {
         } else {
             format!("go depth {}", self.depth)
         };
-        self.send(&cmd)?;
+        self.queue(&cmd);
+        let batch = std::mem::take(&mut self.pending);
+        self.stdin.write_all(batch.as_bytes()).and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("stockfish write: {e}"))?;
         let mut per: PerMpv = HashMap::new();
         loop {
             let l = self.line()?;
@@ -447,7 +463,8 @@ impl SfClient {
         }
     }
     fn children_eval(&mut self, fen: &str, n: usize) -> Result<HashMap<String, (String, i64)>, String> {
-        self.set_multipv(n)?;
+        debug_assert!(n <= MULTIPV_ALL);
+        self.set_multipv(if n <= MULTIPV_ALL { MULTIPV_ALL } else { n })?;
         self.position(fen)?;
         let per = self.go_read()?;
         Ok(per.into_values().filter_map(|(m, k, v)| m.map(|m| (m, (k, v)))).collect())

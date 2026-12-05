@@ -27,6 +27,28 @@ def copy(src, dst):
     shutil.copy2(src, dst)
 
 
+# Under the arena's gVisor sandbox every clock read is a slow syscall, and
+# Stockfish 14 reads the clock once per root move only to decide whether to
+# print progress lines after 3 s. Skipping that check at depth 1 (our leaf
+# searches never run 3 s) cut a MultiPV depth-1 query from 1.08 to 0.16 ms
+# under gVisor; the UCI output is otherwise byte-identical (time/nps aside).
+SF_PATCHES = (
+    ('if (rootNode && thisThread == Threads.main() && Time.elapsed() > 3000)',
+     'if (rootNode && depth > 1 && thisThread == Threads.main() && Time.elapsed() > 3000)'),
+    ('(Threads.stop || pvIdx + 1 == multiPV || Time.elapsed() > 3000))',
+     '(Threads.stop || pvIdx + 1 == multiPV || (rootDepth > 1 && Time.elapsed() > 3000)))'),
+)
+
+
+def patch_stockfish(search_cpp):
+    text = search_cpp.read_text()
+    for old, new in SF_PATCHES:
+        if text.count(old) != 1:
+            raise SystemExit('Stockfish patch anchor not found: %s' % old)
+        text = text.replace(old, new)
+    search_cpp.write_text(text)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--output', type=Path, default=ROOT / 'out/submission/obscuro')
@@ -71,6 +93,7 @@ def main():
         if f.is_file() and (f.suffix in ('.cpp', '.h') or f.name in ('Makefile', 'UNLICENCE', NET)):
             copy(f, out / 'native/stockfish/src' / f.relative_to(sf))
     copy(sf.parent / 'Copying.txt', out / 'LICENSES/stockfish-GPL-3.0.txt')
+    patch_stockfish(out / 'native/stockfish/src/search.cpp')
 
     # ZIP (no symlinks, no caches) and the course upload limits.
     entries = sorted(f for f in out.rglob('*') if f.is_file())

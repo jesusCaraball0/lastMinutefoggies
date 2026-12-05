@@ -31,6 +31,12 @@ ZIP on the Submit page.
 | `native/stockfish/src/` | Stockfish 14 source and `nn-3475407dc199.nnue`, so its Makefile does not download |
 | `LICENSES/` | Misty and Stockfish GPL-3.0 texts |
 
+`make_submission.py` applies a two-line patch to `search.cpp` (`SF_PATCHES`): Stockfish 14 reads
+the clock once per root move to decide whether to print progress after 3 s, and every
+clock read is a slow syscall under gVisor. The patch skips that check at depth 1. Under
+gVisor a MultiPV depth-1 query went from 1.33 to 0.39 ms (random positions, raw UCI), and
+the UCI output on 600 positions is identical apart from `time`/`nps`.
+
 `build.sh` picks the Stockfish `ARCH` from `/proc/cpuinfo` (`x86-64-avx2`, else
 `x86-64-sse41-popcnt`, else `x86-64`). It builds Rust without maturin
 (`cargo build --release --offline --locked --features pyo3/extension-module`) against

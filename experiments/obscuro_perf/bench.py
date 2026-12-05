@@ -28,6 +28,7 @@ def main():
     p.add_argument('--label', required=True)
     p.add_argument('--budget', type=float, default=5.0)
     p.add_argument('--plies', type=int, default=20)
+    p.add_argument('--belief', choices=('python', 'native'), default='python')
     p.add_argument('--carry', action='store_true',
                    help='keep the blueprint even when the recorded move differs (exercises the zero-reach fallback)')
     p.add_argument('--workers', type=int, default=3)
@@ -39,6 +40,9 @@ def main():
     session = IncrementalChessSession(evaluator=evaluator, max_nodes=2_000_000, seed=54,
                                       min_roots=256, workers=a.workers)
     belief = ExactStateBelief.initial(True, max_states=None) if 'max_states' in ExactStateBelief.initial.__code__.co_varnames else ExactStateBelief.initial(True)
+    if a.belief == 'native':
+        from analysis.obscuro_state_belief import NativeStateBelief
+        belief = NativeStateBelief.initial(True, max_states=1000000)
     tracker = ObservationTracker(True)
     tracker.observe(frames[0]['white'])
     rows = []

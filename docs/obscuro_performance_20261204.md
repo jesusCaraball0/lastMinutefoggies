@@ -150,6 +150,7 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 10: New-marking grouped by parent; direct event JSON | 19,108 | 19,286 | 1,233 | 925 | 515.6 | 6.8 |
 | Fix 11a: trusted snapshots, memoized evaluation | 18,434 | 17,609 | 1,125 | 853 | 474.8 | 6.8 |
 | Fix 11b: float evaluation and per-object fingerprints for trusted snapshots | 18,953 | 18,592 | 1,259 | 891 | 500.4 | 6.6 |
+| Merged with Akshat's native belief (`--belief native`) | 18,421 | 17,947 | 1,246 | 881 | 483.4 | 6.8 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -311,3 +312,16 @@ status. `bench.py --carry` keeps the blueprint even when the recorded move
 differs from the engine's: on game3 the fallback fired at ply 10 and all ten
 decisions completed (mean 16,979 nodes). A unit test forces the error and
 checks the fallback.
+
+**Merge with Akshat's `codex/akshat/repro-perf`.** His Rust exact
+course-state belief (`fow_rust.CourseStateBelief`, `NativeStateBelief`),
+per-phase telemetry and replay bench are merged. Overlaps were resolved in
+favor of this branch's equivalent work (lean UCI reader, Rust child
+generation) and the local fast `ExactStateBelief.advance`; the original
+enumeration is kept as `advance_reference` for his differential tests. All
+350 obscuro/leaf-eval tests pass. On game3 the beliefs are small (at most
+3,117 states), so node counts and setup are unchanged within noise; the
+native belief matters on large beliefs and in the belief update between
+moves, which `choose` does not include. The arena now defaults to the native
+backend with an explicit 1M-state cap when `--max-states` is not given.
+

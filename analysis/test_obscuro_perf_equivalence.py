@@ -155,3 +155,68 @@ class TrustedPassEquivalence(unittest.TestCase):
             self.assertEqual(a.engine.current_strategy(ia, keys), b.engine.current_strategy(ib, keys))
             self.assertEqual([a.engine.regret_get(ia, k) for k in keys], [b.engine.regret_get(ib, k) for k in keys])
             self.assertEqual(a.engine.conditional_values(ia, keys), b.engine.conditional_values(ib, keys))
+
+
+def test_native_children_match_python_chess_and_referee():
+    """fow_rust.obscuro_children vs python-chess push + referee rules/observations."""
+    import random
+    import chess
+    from referee import FowBoard, fow_moves, observation, position_key
+    from analysis.obscuro_growing import _native_children
+    assert _native_children is not None
+
+    def fen_of(b):
+        ep = chess.SQUARE_NAMES[b.ep_square] if b.ep_square is not None else '-'
+        return '%s %s %s %s %d %d' % (b.board_fen(), 'w' if b.turn else 'b', b.castling_xfen(),
+                                      ep, b.halfmove_clock, b.fullmove_number)
+
+    def reference(fen):
+        parent, out = FowBoard(fen), []
+        for m in sorted(fow_moves(parent), key=lambda m: m.uci()):
+            b = parent.copy(stack=False)
+            b.push(m)
+            key = position_key(b)
+            k = b.king(not b.turn)
+            out.append((m.uci(), fen_of(b), b.board_fen(), b.turn, key[2], key[3],
+                        observation(b, True), observation(b, False),
+                        k is None or b.is_attacked_by(b.turn, k), b.halfmove_clock,
+                        next(b.generate_pseudo_legal_moves(), None) is not None))
+        return out
+
+    rng, compared = random.Random(7), 0
+    for _ in range(40):
+        b = FowBoard()
+        for _ in range(200):
+            fen = fen_of(b)
+            assert [tuple(x) for x in _native_children(fen)] == reference(fen), fen
+            compared += 1
+            k = b.king(not b.turn)
+            moves = fow_moves(b)
+            if k is None or b.is_attacked_by(b.turn, k) or not moves:
+                break
+            special = [m for m in moves if b.is_castling(m) or b.piece_type_at(m.from_square) == chess.PAWN]
+            m = rng.choice(special if special and rng.random() < 0.5 else moves)
+            b = FowBoard(fen)
+            b.push(m)
+    assert compared > 1000
+
+
+def test_native_child_histories_match_python_path():
+    from analysis.obscuro_growing import _child_histories, _child_histories_py
+    from analysis.obscuro_chess_game import _infoset
+    import chess
+    from referee import FowBoard, position_key
+    from analysis.obscuro_chess_game import ChessHistory
+    from analysis.obscuro_reuse import PrivateHistory
+    for fen in ('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+                'r3k2r/ppp2ppp/8/3pP3/8/8/PPP2PPP/R3K2R w KQkq d6 0 9',
+                'r3k2r/pPp2ppp/8/8/8/8/PP3PpP/R3K2R b KQkq - 3 20'):
+        for perspective in (True, False):
+            rec = ChessHistory('root', fen, (PrivateHistory(), PrivateHistory()),
+                               (position_key(FowBoard(fen)),))
+            fast, slow = _child_histories(rec, perspective), _child_histories_py(rec, perspective)
+            assert [(a, c, r) for a, c, _, r in fast] == [(a, c, r) for a, c, _, r in slow]
+            for (_, c, b, _), (_, _, b2, _) in zip(fast, slow):
+                assert b.turn == b2.turn and b.fen(en_passant='fen') == b2.fen(en_passant='fen')
+                for p in (0, 1):
+                    assert _infoset(p, c.private[p]) == _infoset(p, PrivateHistory(c.private[p].events))

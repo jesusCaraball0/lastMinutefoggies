@@ -108,7 +108,8 @@ class GrowingWorkers:
                 try:
                     # Only the immutable selected record crosses outside lock.
                     # Worker-local evaluator/process cannot be used by its peer.
-                    expansion = ChessExpander({history: record}, evaluator, self.perspective)(history)
+                    expansion = ChessExpander({history: record}, evaluator, self.perspective,
+                                              strict=getattr(self.native, 'strict', True))(history)
                     with self.lock:
                         self._status['evaluations'] += 1
                         if self.native.nodes[history].role != 'leaf':

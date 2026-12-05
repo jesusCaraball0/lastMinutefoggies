@@ -13,6 +13,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use dashmap::DashSet;
 
 use pyo3::prelude::*;
+mod obscuro_children;
 use rayon::prelude::*;
 
 // EXPERIMENT (2026-05-29): faster global allocator. The eq pass allocates a
@@ -5235,6 +5236,7 @@ use xiangqi::*;
 #[pymodule]
 fn fow_rust(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ping, m)?)?;
+    m.add_function(wrap_pyfunction!(obscuro_children::obscuro_children, m)?)?;
     m.add_function(wrap_pyfunction!(mt_res53_check, m)?)?;
     m.add_class::<EqEngine>()?;
     m.add_class::<PEnumState>()?;

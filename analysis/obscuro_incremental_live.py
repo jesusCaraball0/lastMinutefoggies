@@ -11,6 +11,7 @@ from fractions import Fraction
 import hashlib
 import json
 import random
+import os
 import time
 
 from analysis.obscuro_chess_game import ChessHistory, _infoset, _validate_history, ResourceLimit
@@ -147,11 +148,13 @@ class IncrementalChessSession:
         retained_infosets = {(0 if n.role == 'us' else 1, n.infosets[0 if n.role == 'us' else 1])
                              for h, n in partial.snapshot.forest.indexed_nodes.items()
                              if h in retained and n.role in ('us', 'opponent')}
-        provider = ChessExpander(records, self.evaluator, belief.perspective)
+        strict = os.environ.get('OBSCURO_STRICT_AUDIT') == '1'
+        provider = ChessExpander(records, self.evaluator, belief.perspective, strict=strict)
         shared = None if not groups else SharedContinuation(partial.snapshot, groups)
         native = NativeGrowingSearch(partial if shared is None else shared,
             partial.boundary_actors, provider, seed=seed, max_nodes=self.max_nodes,
             plain=shared is None)
+        native.strict = strict
         info = _infoset(0, belief.current_private)
         if not any(n.role == 'us' and n.infosets[0] == info for n in native.nodes.values()):
             native.expand_history(current[0], initial=True)

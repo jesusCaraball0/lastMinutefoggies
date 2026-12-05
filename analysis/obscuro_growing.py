@@ -64,7 +64,7 @@ class Expansion:
             raise ValueError('Expansion needs distinct action/history children')
 
 
-def _child_histories(record, perspective):
+def _child_histories_py(record, perspective):
     """All referee children of one validated history, in sorted UCI order.
 
     Equivalent to calling _advance_history per action, but parses the parent
@@ -112,21 +112,94 @@ def _child_histories(record, perspective):
     return out
 
 
+class _LazyBoard:
+    """A child FowBoard parsed only if a consumer needs more than its turn."""
+    __slots__ = ('_fen', 'turn', '_board')
+
+    def __init__(self, fen, turn):
+        self._fen, self.turn, self._board = fen, turn, None
+
+    def _get(self):
+        if self._board is None:
+            from referee import FowBoard
+            self._board = FowBoard(self._fen)
+        return self._board
+
+    def copy(self, *a, **k):
+        return self._get().copy(*a, **k)
+
+    def __getattr__(self, name):
+        return getattr(self._get(), name)
+
+
+try:
+    from fow_rust import obscuro_children as _native_children
+except ImportError:  # older wheel: keep the python-chess path
+    _native_children = None
+
+
+def _child_histories(record, perspective):
+    """All referee children of one validated history, in sorted UCI order.
+
+    Same output as _child_histories_py (and so as _advance_history per
+    action), with moves, push, observations, FEN and position key computed by
+    fow_rust.obscuro_children; checked field by field against python-chess
+    and referee.observation in test_obscuro_perf_equivalence.py.
+    """
+    if _native_children is None:
+        return _child_histories_py(record, perspective)
+    from analysis.obscuro_chess_game import _GAME_OVER
+    from analysis.obscuro_state_belief import _successor_record
+    actor = 0 if (record.fen.split(' ', 2)[1] == 'w') == perspective else 1
+    counts = Counter(record.positions)
+    out = []
+    prefix = record.history + '/'
+    for (action, fen, placement, turn, rights, key_ep, obs_w, obs_b,
+         king_capturable, halfmove, has_moves) in _native_children(record.fen):
+        private = list(record.private)
+        private[actor] = private[actor].extended('own_action', action)
+        obs = (obs_w, obs_b) if perspective else (obs_b, obs_w)
+        for player in (0, 1):
+            private[player] = private[player].extended('observation', obs[player])
+        key = (placement, turn, rights, key_ep)
+        if king_capturable:
+            result = ('1-0' if turn else '0-1', 'King capturable')
+        elif counts[key] + 1 >= 3:
+            result = ('1/2-1/2', 'Threefold repetition')
+        elif halfmove >= 100:
+            result = ('1/2-1/2', '50-move rule')
+        elif not has_moves:
+            result = ('0-1' if turn else '1-0', 'No legal moves')
+        else:
+            result = None
+        if result is not None:
+            private = [p if p.events[-1].value == _GAME_OVER else p.extended('observation', _GAME_OVER)
+                       for p in private]
+        child = _successor_record(prefix + action, fen, tuple(private), record.positions + (key,))
+        out.append((action, child, _LazyBoard(fen, turn), result))
+    return out
+
+
 class ChessExpander:
     """All legal children of ONE chess history, with one parent MultiPV call."""
-    def __init__(self, records, evaluator, perspective):
+    def __init__(self, records, evaluator, perspective, *, strict=True):
         if type(perspective) is not bool or not callable(evaluator):
             raise ValueError('Explicit chess perspective and evaluator required')
         self.records = dict(records)
         self.evaluator, self.perspective = evaluator, perspective
+        # strict=False skips re-validating our own records (history replay and
+        # the terminal re-check). The search only ever asks to expand 'leaf'
+        # nodes it built itself; tests keep strict=True.
+        self.strict = strict
 
     def __call__(self, history):
         from referee import outcome
         record = self.records[history]
-        _validate_history(record, self.perspective)
         board = record.board()
-        if outcome(board, Counter(record.positions)) is not None:
-            raise ValueError('Cannot expand a referee-terminal history')
+        if self.strict:
+            _validate_history(record, self.perspective)
+            if outcome(board, Counter(record.positions)) is not None:
+                raise ValueError('Cannot expand a referee-terminal history')
         expanded = _child_histories(record, self.perspective)
         actions = tuple(a for a, *_ in expanded)
         targeted = getattr(self.evaluator, 'children_for', None)
@@ -309,6 +382,11 @@ class NativeGrowingSearch:
     with plain=True for explicit first-game initialization without fabricated
     previous values. Boundary actors cover every leaf in the full snapshot.
     """
+    # Audit-only invariants on publication (infoset identity maps, perfect
+    # recall, ancestor/descendant stage separation). On by default and in
+    # tests; the live session turns them off (OBSCURO_STRICT_AUDIT=1 restores).
+    strict = True
+
     def __init__(self, continuation, boundary_actors=None, expander=None, *, seed=0,
                  max_nodes=10000, plain=False, initial_policy=None):
         if type(seed) is not int or type(max_nodes) is not int or max_nodes < 1 or type(plain) is not bool:
@@ -759,6 +837,8 @@ class NativeGrowingSearch:
         for child in children:
             if child.node.history in self.nodes:
                 raise ValueError('A new child history cannot alias old topology')
+            if not self.strict:
+                continue
             self._validate_identity(child.node, child.evidence, child.boundary_actor, commit=False)
             ancestor = history
             while True:
@@ -781,7 +861,7 @@ class NativeGrowingSearch:
         # so a failure here can only come from a collision among new children.
         self._undo = []
         try:
-            for child in children:
+            for child in (children if self.strict else ()):
                 self._validate_identity(child.node, child.evidence, child.boundary_actor, commit=True)
         except Exception:
             for key, rkey, had_identity, had_reverse, had_turn in reversed(self._undo):

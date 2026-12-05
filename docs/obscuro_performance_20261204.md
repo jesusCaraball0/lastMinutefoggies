@@ -146,6 +146,7 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 7: native C.4 conditional values + **leaf-value bug fix** | 10,266 | 10,138 | 860 | 503 | 268.6 | 7.2 |
 | Fix 8a: bulk unbuffered UCI reads | 10,859 | 10,586 | 846 | 521 | 284.2 | 6.2 |
 | Fix 8: trusted native pass + undo-log publication | 9,723 | 9,367 | 839 | 498 | 250.6 | 6.6 |
+| Fix 9: Rust child generation, incremental infoset hash, audit checks off in live play | 14,042 | 14,173 | 970 | 664 | 378.4 | 6.4 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -235,3 +236,25 @@ expansion spends about 37 ms in `ChessExpander` (7 ms of it in SF14
 `publish_expansion` under the lock, and about 2.5 ms waiting for the lock.
 Solver steps cost 1.5 ms. The limit is now Python per-node work and the GIL,
 not the solver, so further big gains need tree growth and expansion in Rust.
+
+**Fix 9 (+37–45% nodes over fixes 7–8).** Three changes to the per-expansion
+Python work:
+
+- `fow_rust.obscuro_children(fen)` computes, in one native call per
+  expansion, each FoW child's move, python-chess `push` result, child FEN,
+  referee position key, both observation strings and the
+  repetition-independent parts of `referee.outcome`. Repetition counting stays
+  in Python. A test compares every field against python-chess and
+  `referee.observation` over random FoW playouts biased toward castling, en
+  passant and promotions; an ad hoc run compared 358,742 children with no
+  difference. Child boards for the evaluator are now parsed lazily, only for
+  the castling/fallback cases.
+- Infoset IDs (`sha256` of the whole private-history JSON) are now computed
+  incrementally from the parent's cached hash state plus the one new event.
+  The digests are byte-identical, so saved states and other callers agree.
+- Audit-only invariant checks (replaying and re-validating our own records
+  before expansion, the infoset identity maps, perfect-recall and
+  ancestor/descendant separation checks on publication) are skipped in the
+  live session. They catch bugs in our code, not game facts. They remain on
+  by default and in all tests (`strict=True`); set `OBSCURO_STRICT_AUDIT=1` to
+  run them live. The action-label consistency and history-alias checks stay on.

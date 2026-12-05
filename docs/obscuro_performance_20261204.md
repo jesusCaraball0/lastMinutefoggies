@@ -686,3 +686,36 @@ Two costs remain, both outside memory:
 - **Remaining bytes per node.** `EqNode` is 168 B and is mostly unused fields.
   The pass scratch keeps a 24 B copy of every node. Infoset strings are about
   90 B each and could be stored as 32-byte digests.
+
+## Solver, setup and belief recovery — December 5, 2026 (v4)
+
+Measured with W=3 and the cap lifted, on Black's moves of a local v2 game (Mac):
+
+- **New-node marking inside the pass.** `mark_seen` took 25–35% of solver time,
+  because it rebuilt two hash maps and walked a path for every New group on each
+  pass. During `search` the fast pass now clears the New flag of every node it
+  enters with cf > 0. That is the same rule: every edge from a weighted root is
+  passable for the traverser. An engine-node index maps each flag back to its
+  tree node. Checked passes (every 64th) and `step()` outside `search` still call
+  `mark_seen`. A temporary cross-check ran both over 8 searches and found no
+  difference. The result is 25–40% more iterations per move.
+- **Zero-weight roots.** These were valued with an unpruned `eq_eval` on every
+  pass. The scratch copy now skips zero-probability branches, which gives the
+  same value.
+- **Memory.** About 0.5 KB per node, down from 0.7 KB:
+  - pass buffers are freed after each search;
+  - `EqNode.pos` is boxed, shrinking `EqNode` from 168 B to 120 B;
+  - node arrays are reserved at the cap instead of doubling past it.
+- **Carryover setup.** It took 4.8 s with 15.7k retained roots and 0.7–2.5 s on
+  later runs. `relevant_positions` no longer parses a board: a record's last
+  position is its own key, and the halfmove clock comes from the FEN. Exact root
+  weights are computed once per row instead of four times.
+- **Belief recovery.** Three stalls from local games were replayed offline:
+  - the exact replay took 20 s, 262 s, and over 186 s;
+  - the old 20k-sample resample failed on all three;
+  - resampling at the belief cap recovered two in 2–20 s.
+
+  The driver now uses that resample, for up to 60 s and at most a third of the
+  clock, after a 12 s exact attempt.
+- **Node cap 1.5M.** Two full 180+2 games against v2 peaked at 1.4–1.6 GB RSS,
+  with beliefs up to 379k states.

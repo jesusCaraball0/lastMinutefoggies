@@ -140,7 +140,7 @@ def main(argv=None):
     p.add_argument('--min-roots', type=int, default=256)
     p.add_argument('--belief-memory-gb', type=float, default=0.5,
                    help='belief state cap at 1,150 B/state; a step peaks near 2.5 KB/state')
-    p.add_argument('--max-nodes', type=int, default=800000)
+    p.add_argument('--max-nodes', type=int, default=1500000)
     p.add_argument('--emergency-seconds', type=float, default=8.0,
                    help='below this clock, play the fallback move without searching')
     p.add_argument('--margin-seconds', type=float, default=0.35)
@@ -148,7 +148,7 @@ def main(argv=None):
     p.add_argument('--belief-seconds-max', type=float, default=12.0,
                    help='time allowance for one move\'s belief steps (sampled-belief recovery)')
     p.add_argument('--belief-rescue-seconds', type=float, default=60.0,
-                   help='longest exact belief replay after a failed resample (capped at a third of the clock)')
+                   help='longest anchor resample after the exact belief replay overruns (capped at a third of the clock)')
     p.add_argument('--rss-soft-gb', type=float, default=2.6,
                    help='above this, drop the carried tree and caches before searching')
     p.add_argument('--rss-hard-gb', type=float, default=3.2,
@@ -270,24 +270,15 @@ def main(argv=None):
                         if getattr(belief, 'anchor', None) is None:
                             raise
                         info.update(belief_recovery=repr(limit))
-                        try:
-                            # Re-derive a smaller sample from the anchor.
-                            type(belief).deadline = time.monotonic() + args.belief_seconds_max / 2
-                            belief = belief.resample(queued, seed=ply)
-                            queued.clear()
-                        except Exception as resample_error:
-                            # Last resort while the clock allows: the exact replay
-                            # with a longer allowance (one stall took 20 s unloaded).
-                            left = remaining - (time.monotonic() - started) - args.emergency_seconds
-                            longer = min(args.belief_rescue_seconds, left / 3)
-                            info.update(belief_resample_error=repr(resample_error), belief_rescue_allowance=longer)
-                            if longer <= first:
-                                raise
-                            type(belief).deadline = time.monotonic() + longer
-                            try:
-                                advance_all(holder, queued)
-                            finally:
-                                belief = holder[0]
+                        # Re-derive a sample from the anchor. Near-cap samples
+                        # keep the true lineage far more often than small ones
+                        # (one stall: exact replay 262 s, this 7-20 s).
+                        left = remaining - (time.monotonic() - started) - args.emergency_seconds
+                        allowance = min(args.belief_rescue_seconds, left / 3)
+                        info.update(belief_rescue_allowance=allowance)
+                        type(belief).deadline = time.monotonic() + allowance
+                        belief = belief.resample(queued, seed=ply, keep=belief.max_states, attempts=1000)
+                        queued.clear()
                         info.update(belief_recovery_seconds=time.monotonic() - belief_started)
                     belief_seconds = time.monotonic() - belief_started
                     available = remaining - (time.monotonic() - started) - args.margin_seconds

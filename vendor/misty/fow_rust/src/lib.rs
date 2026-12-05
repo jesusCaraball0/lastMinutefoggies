@@ -2149,7 +2149,9 @@ struct EqNode {
     /// Python mirror (which doesn't pass a board yet); Some for nodes the Rust
     /// tree builds itself (roots from PEnumState, and — later — expanded
     /// children). The prerequisite for moving expansion/selection into Rust.
-    pos: Option<NodePos>,
+    /// Boxed: most nodes (all of Obscuro's) carry no board, so this keeps
+    /// EqNode small.
+    pos: Option<Box<NodePos>>,
     /// WS2 (slice 2): running hash of each side's observation history along the
     /// path to this node. info_set_id = (to_move, obs_history_of_side_to_move),
     /// so the node's infoset is interned from (to_move_white, hist_of_to_move).
@@ -3150,7 +3152,7 @@ impl EqEngine {
             };
             for &gc_id in &child.child_nodes {
                 if let Some(gc) = self.nodes.get(gc_id as usize) {
-                    if let Some(pp) = &gc.pos {
+                    if let Some(pp) = gc.pos.as_deref() {
                         out.push((node_pos_to_fen(pp), gc_id));
                     }
                 }
@@ -3216,7 +3218,7 @@ impl EqEngine {
                     Some(n) => n,
                     None => continue,
                 };
-                let pp = match &gc.pos {
+                let pp = match gc.pos.as_deref() {
                     Some(NodePos::Chess(pp)) => pp,
                     _ => continue, // chess-only carryover
                 };
@@ -3395,7 +3397,7 @@ impl EqEngine {
             child_keys: Vec::new(),
             child_nodes: Vec::new(),
             chance: None,
-            pos: Some(pos),
+            pos: Some(Box::new(pos)),
             hist_white: 0,
             hist_black: 0,
         });
@@ -3407,7 +3409,7 @@ impl EqEngine {
     fn node_fen(&self, node_id: u32) -> Option<String> {
         self.nodes
             .get(node_id as usize)
-            .and_then(|n| n.pos.as_ref())
+            .and_then(|n| n.pos.as_deref())
             .map(node_pos_to_fen)
     }
 
@@ -3745,7 +3747,7 @@ impl EqEngine {
         let parent = self.nodes.get(node_id as usize).ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err(format!("expand_node: no node {node_id}"))
         })?;
-        let parent_pos = match parent.pos.clone() {
+        let parent_pos = match parent.pos.as_deref().cloned() {
             Some(NodePos::Chess(pp)) => pp,
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -3830,7 +3832,7 @@ impl EqEngine {
                 child_keys: Vec::new(),
                 child_nodes: Vec::new(),
             chance: None,
-                pos: Some(NodePos::Chess(pack(&next_setup))),
+                pos: Some(Box::new(NodePos::Chess(pack(&next_setup)))),
                 hist_white: child_hist_white,
                 hist_black: child_hist_black,
             });
@@ -4523,7 +4525,7 @@ impl EqEngine {
         let parent = self.nodes.get(node_id as usize).ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err(format!("expand_node: no node {node_id}"))
         })?;
-        let prev_setup = match parent.pos.clone() {
+        let prev_setup = match parent.pos.as_deref().cloned() {
             Some(NodePos::Mini(ms)) => ms,
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -4592,7 +4594,7 @@ impl EqEngine {
                 child_keys: Vec::new(),
                 child_nodes: Vec::new(),
             chance: None,
-                pos: Some(NodePos::Mini(next_setup)),
+                pos: Some(Box::new(NodePos::Mini(next_setup))),
                 hist_white: child_hist_white,
                 hist_black: child_hist_black,
             });
@@ -4629,7 +4631,7 @@ impl EqEngine {
         let parent = self.nodes.get(node_id as usize).ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err(format!("expand_node: no node {node_id}"))
         })?;
-        let prev_setup = match parent.pos.clone() {
+        let prev_setup = match parent.pos.as_deref().cloned() {
             Some(NodePos::Xiangqi(xs)) => xs,
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -4695,7 +4697,7 @@ impl EqEngine {
                 child_keys: Vec::new(),
                 child_nodes: Vec::new(),
             chance: None,
-                pos: Some(NodePos::Xiangqi(next_setup)),
+                pos: Some(Box::new(NodePos::Xiangqi(next_setup))),
                 hist_white: child_hist_white,
                 hist_black: child_hist_black,
             });

@@ -202,6 +202,8 @@ class IncrementalChessSession:
                              iterations, max(iterations*100, 1000),
                              None if labels is None else (iset, len(labels)),
                              int(os.environ.get('OBSCURO_NATIVE_OUTSTANDING', '0')))
+        # The pass buffers are not needed for the decision or the carryover.
+        tree.release_buffers()
         cache = {}
         for elapsed, support in tree.take_timed():
             key = tuple(support)
@@ -296,21 +298,23 @@ class IncrementalChessSession:
             # previous value and build this turn from fresh singleton roots.
             reset, current, rows_by_group = str(error), [], []
         F = Fraction
-        if any(not sum((F(c)*F(u) for _, c, u, _ in rows), F(0)) for _, rows, _, _ in rows_by_group):
-            reset, current, rows_by_group = 'Opponent root has zero counterfactual reach', [], []
+        # Exact reach weights c*u, computed once per row.
+        rows_by_group = [(info, sorted(rows), cfv, path) for info, rows, cfv, path in rows_by_group]
+        weights = [[F(c)*F(u) for _, c, u, _ in rows] for _, rows, _, _ in rows_by_group]
+        if any(not sum(w, F(0)) for w in weights):
+            reset, current, rows_by_group, weights = 'Opponent root has zero counterfactual reach', [], [], []
         groups, specs = [], []
         self._debug_rows = rows_by_group
-        for info, rows, cfv, path in sorted(rows_by_group):
-            rows = sorted(rows)
-            normalizer = sum((F(c)*F(u) for _, c, u, _ in rows), F(0))
+        for (info, rows, cfv, path), w in sorted(zip(rows_by_group, weights)):
+            normalizer = sum(w, F(0))
             names = tuple('#%d' % h for h, *_ in rows)
             terms = tuple(GiftTerm(j, a, F(v), F(av), max(F(0), F(av)-F(v))) for j, a, v, av in path)
-            chance = tuple((n, F(c)*F(u)/normalizer) for n, (_, c, u, _) in zip(names, rows))
+            chance = tuple((n, x/normalizer) for n, x in zip(names, w))
             groups.append(RootGroup(info, names, chance,
                                     F(cfv)/normalizer-sum((t.contribution_us for t in terms), F(0)),
                                     F(rows[0][3]), 'retained old partial-profile conditional value minus reach gift (native)',
                                     ReachGift('native-tree', names, terms)))
-            specs.append((info, [(h, float(F(c)*F(u)/normalizer)) for h, c, u, _ in rows]))
+            specs.append((info, [(row[0], float(p)) for row, (_, p) in zip(rows, chance)]))
         from analysis.obscuro_state_belief import _successor_record
         represented = [_successor_record('#', r[0], (), tuple(r[1]))
                        for r in old_tree.records_of(current) if r is not None]

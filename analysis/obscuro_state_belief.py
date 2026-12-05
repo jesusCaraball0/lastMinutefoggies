@@ -126,9 +126,11 @@ def relevant_positions(record):
     rights cannot recur either. This uses referee keys, never orthodox check/EP
     legality; retaining extra EP keys is conservative and exact.
     """
-    board = record.board()
-    tail = record.positions[-(board.halfmove_clock+1):]
-    rights = position_key(board)[2]
+    # A record's last position is its own referee key (ChessHistory checks
+    # this), so neither field needs a parsed board.
+    halfmove = int(record.fen.split(' ')[4])
+    tail = record.positions[-(halfmove+1):]
+    rights = record.positions[-1][2]
     return tuple(p for p in tail if p[2] == rights)
 
 

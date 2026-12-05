@@ -48,10 +48,10 @@ workspace.
   king visibly safe). A belief step that fails, three consecutive search failures,
   or a missing Stockfish disable search for the rest of the game; the bot still
   plays legal moves.
-- **Belief recovery.** A sampled belief's exact replay gets `min(12 s, clock/4)`.
-  If it overruns, it resamples from the anchor (6 s). If that fails, it retries
-  the exact replay with up to 60 s, never more than a third of the clock left.
-  Only then does search stop for the game.
+- **Belief recovery.** When a sampled belief loses every state, its exact replay
+  gets `min(12 s, clock/4)`. If that overruns, it resamples from the anchor at the
+  belief cap for up to 60 s, never more than a third of the remaining clock. Only
+  if that fails does search stop for the game.
 - **Protocol-only stdout.** Protocol lines go to a private duplicate of fd 1;
   fd 1 is pointed at stderr, so stray prints from Python, Rust or children cannot
   forfeit.
@@ -61,7 +61,7 @@ workspace.
   and queues belief updates, replaying them when the clock recovers.
 - **Memory (4 GiB per bot).** Belief cap about 467,000 states (`--belief-memory-gb 0.5`
   at 1,150 B/state; a belief step peaks near 2.5 KB/state, measured), sampled above
-  that; tree cap 800,000 nodes (about 0.7 KB each), SF14 evaluator caches cleared at 20,000
+  that; tree cap 1,500,000 nodes (about 0.5 KB each), SF14 evaluator caches cleared at 20,000
   positions (`OBSCURO_SF_CACHE_ENTRIES`). If resident memory passes 2.6 GiB the
   carried tree and caches are dropped; above 3.2 GiB it plays the fallback move
   and queues belief steps until memory allows a search again.

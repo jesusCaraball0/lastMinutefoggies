@@ -522,6 +522,13 @@ struct PassScratch {
     keys: Vec<u32>,
     probs: Vec<f64>,
     has_actions: Vec<bool>,
+    /// Diagnostics: nodes entered by collect, and seconds evaluating zero-weight roots.
+    visits: u64,
+    zero_seconds: f64,
+    /// Lent by TreeState::native_index during a pass (empty otherwise):
+    /// New flags by engine node, cleared as collect reaches them (into `seen`).
+    new_native: Vec<bool>,
+    seen: Vec<u32>,
 }
 
 impl PassScratch {
@@ -606,9 +613,46 @@ impl PassScratch {
         &mut self.contrib[iset]
     }
 
+    /// crate::eq_eval on the compact copy, skipping zero-probability
+    /// branches (their weighted contribution is exactly zero: values are finite).
+    fn eval(&self, eng: &EqEngine, id: u32, pw: bool) -> f64 {
+        let node = self.cnodes[id as usize];
+        if node.flags & C_TERMINAL != 0 {
+            return if pw { node.value } else { -node.value };
+        }
+        if node.len == 0 {
+            return node.value;
+        }
+        let (first, n) = (node.first as usize, node.len as usize);
+        let mut value = 0.0f64;
+        if node.flags & C_CHANCE != 0 {
+            for i in 0..n {
+                let p = self.probs[first + i];
+                if p != 0.0 {
+                    value += p * self.eval(eng, self.children[first + i], pw);
+                }
+            }
+        } else {
+            let strategy = crate::eq_current_strategy(&eng.infosets[node.infoset as usize], &self.keys[first..first + n]);
+            for (i, p) in strategy.into_iter().enumerate() {
+                if p != 0.0 {
+                    value += p * self.eval(eng, self.children[first + i], pw);
+                }
+            }
+        }
+        value
+    }
+
     fn collect(&mut self, eng: &EqEngine, id: u32, tw: bool, pw: bool, cf: f64) -> f64 {
         if cf == 0.0 {
             return 0.0;
+        }
+        self.visits += 1;
+        if let Some(f) = self.new_native.get_mut(id as usize) {
+            if *f {
+                *f = false;
+                self.seen.push(id);
+            }
         }
         let node = self.cnodes[id as usize];
         if node.flags & C_TERMINAL != 0 {
@@ -731,7 +775,9 @@ impl PassScratch {
         order.sort_by_key(|&i| roots[i]);
         for i in order {
             values[i] = if weights[i] == 0.0 {
-                let value = crate::eq_eval(&eng.nodes, &eng.infosets, None, roots[i], pw);
+                let t = Instant::now();
+                let value = self.eval(eng, roots[i], pw);
+                self.zero_seconds += t.elapsed().as_secs_f64();
                 if tw == pw { value } else { -value }
             } else {
                 self.collect(eng, roots[i], tw, pw, weights[i])
@@ -786,6 +832,14 @@ struct Status {
     publish_seconds: f64,
     select_seconds: f64,
     step_seconds: f64,
+    /// Solver time split: mark_seen, checked (full-DFS) passes, fast passes,
+    /// and within fast passes the unpruned evaluation of zero-weight roots.
+    mark_seconds: f64,
+    checked_seconds: f64,
+    fast_seconds: f64,
+    zero_root_seconds: f64,
+    /// Nodes entered by fast-pass traversals (after pruning).
+    pass_visits: u64,
 }
 
 #[derive(Default)]
@@ -836,6 +890,11 @@ struct TreeState {
     /// Record publications for take_log / retain(entries=True). The live
     /// search turns this off: the log holds every child's strings (~750 B/node).
     keep_log: bool,
+    /// During a search: engine node -> tree node, and the New flag by engine
+    /// node, so a fast pass marks reached New nodes itself instead of a
+    /// separate mark_seen walk (same rule: every edge passable for the
+    /// traverser, which is exactly cf > 0 in the pass).
+    native_index: Option<(Vec<u32>, Vec<bool>)>,
 }
 
 enum Published {
@@ -888,6 +947,10 @@ impl InfoTable {
 }
 
 impl TreeState {
+    fn scratch_zero_seconds(&self) -> f64 {
+        self.scratch.zero_seconds
+    }
+
     fn intern(&mut self, player: u8, info: &str) -> u32 {
         let id = self.info.id(info);
         if let Some(&i) = self.intern.get(&(player, id)) {
@@ -914,6 +977,15 @@ impl TreeState {
     fn add_new(&mut self, h: u32) {
         if !self.is_new[h as usize] {
             self.is_new[h as usize] = true;
+            let native = self.nodes[h as usize].native as usize;
+            if let Some((tree_of, flags)) = &mut self.native_index {
+                if flags.len() <= native {
+                    flags.resize(native + 1, false);
+                    tree_of.resize(native + 1, NONE);
+                }
+                flags[native] = true;
+                tree_of[native] = h;
+            }
             self.new_groups.entry(self.nodes[h as usize].parent).or_default().push(h);
         }
     }
@@ -1005,6 +1077,11 @@ impl TreeState {
         }
         for h in &seen {
             self.is_new[*h as usize] = false;
+            if let Some((_, flags)) = &mut self.native_index {
+                if let Some(f) = flags.get_mut(self.nodes[*h as usize].native as usize) {
+                    *f = false;
+                }
+            }
         }
         groups.retain(|_, kids| {
             kids.retain(|h| self.is_new[*h as usize]);
@@ -1020,12 +1097,37 @@ impl TreeState {
         let mut values = Vec::new();
         for player in 0..2u8 {
             let pw = if player == 0 || self.plain { &weights } else { &ones };
-            self.mark_seen(eng, player, pw);
             let checked = self.iteration % 64 == 0;
+            let fast = !checked && self.fast_pass && eng.kluss_keep.is_none();
+            let in_pass = fast && self.native_index.is_some();
+            if !in_pass {
+                let t = Instant::now();
+                self.mark_seen(eng, player, pw);
+                self.status.mark_seconds += t.elapsed().as_secs_f64();
+            }
+            let t = Instant::now();
             values = if checked {
-                eng.frozen_pass_inner(self.roots.clone(), true, player == 0, pw.clone())?
-            } else if self.fast_pass && eng.kluss_keep.is_none() {
-                self.scratch.pass(eng, &mut self.dirty, &self.roots, true, player == 0, pw)?
+                let v = eng.frozen_pass_inner(self.roots.clone(), true, player == 0, pw.clone())?;
+                self.status.checked_seconds += t.elapsed().as_secs_f64();
+                v
+            } else if fast {
+                if in_pass {
+                    self.scratch.new_native = std::mem::take(&mut self.native_index.as_mut().unwrap().1);
+                }
+                let v = self.scratch.pass(eng, &mut self.dirty, &self.roots, true, player == 0, pw);
+                if in_pass {
+                    let (tree_of, flags) = self.native_index.as_mut().unwrap();
+                    *flags = std::mem::take(&mut self.scratch.new_native);
+                    for native in self.scratch.seen.drain(..) {
+                        let h = tree_of[native as usize];
+                        if h != NONE {
+                            self.is_new[h as usize] = false;
+                        }
+                    }
+                }
+                let v = v?;
+                self.status.fast_seconds += t.elapsed().as_secs_f64();
+                v
             } else {
                 eng.frozen_pass_trusted(self.roots.clone(), true, player == 0, pw.clone())?
             };
@@ -1422,6 +1524,7 @@ impl TreeState {
             last_values: Vec::new(), iteration: 0, revision: 0, perspective, max_nodes, rng,
             log: Vec::new(), log_cursor: 0, info: InfoTable::default(),
             timed: Vec::new(), status: Status::default(), scratch: PassScratch::default(), fast_pass: true, dirty: Vec::new(), keep_log: true,
+            native_index: None,
         }
     }
 
@@ -1890,6 +1993,7 @@ impl ObscuroTree {
             log: Vec::new(),
             log_cursor: 0,
             keep_log: true,
+            native_index: None,
             info,
             timed: Vec::new(),
             status: Status::default(),
@@ -2282,6 +2386,14 @@ impl ObscuroTree {
         self.st.fast_pass = on;
     }
 
+    /// Free the solver pass buffers (rebuilt on the next pass if needed):
+    /// about 100 B per node that would otherwise stay resident between
+    /// searches and during the carryover copy.
+    fn release_buffers(&mut self) {
+        self.st.scratch = PassScratch::default();
+        self.st.dirty = Vec::new();
+    }
+
     /// Record publications for take_log / retain(entries=True) (default on).
     /// Turning it off drops the log recorded so far.
     fn set_keep_log(&mut self, on: bool) {
@@ -2376,6 +2488,21 @@ impl ObscuroTree {
             }
         }
         let mut eng = take_engine(engine);
+        // Size the node arrays for the cap once: letting a Vec double past it
+        // would leave up to half of a 1M+ element array unused.
+        let mut tree_of = vec![NONE; eng.nodes.len()];
+        let mut flags = vec![false; eng.nodes.len()];
+        for (h, n) in self.st.nodes.iter().enumerate() {
+            if let Some(t) = tree_of.get_mut(n.native as usize) {
+                *t = h as u32;
+                flags[n.native as usize] = self.st.is_new[h];
+            }
+        }
+        self.st.native_index = Some((tree_of, flags));
+        let room = self.st.max_nodes.saturating_sub(self.st.nodes.len());
+        self.st.nodes.reserve_exact(room);
+        self.st.is_new.reserve_exact(room);
+        eng.nodes.reserve_exact((self.st.max_nodes + 4096).saturating_sub(eng.nodes.len()));
         let params = SearchParams { elapsed0, expand_until, deadline, budget, max_iterations, max_attempts, root, target };
         let st = &mut self.st;
         let perspective = st.perspective;
@@ -2421,6 +2548,7 @@ impl ObscuroTree {
             (r, evals)
         });
         put_engine(engine, eng);
+        self.st.native_index = None;
         for (ev, x) in evaluators.iter().zip(evals) {
             ev.borrow_mut().inner = Some(x);
         }
@@ -2444,6 +2572,11 @@ impl ObscuroTree {
         d.set_item("publish_seconds", s.publish_seconds)?;
         d.set_item("select_seconds", s.select_seconds)?;
         d.set_item("step_seconds", s.step_seconds)?;
+        d.set_item("mark_seconds", s.mark_seconds)?;
+        d.set_item("checked_seconds", s.checked_seconds)?;
+        d.set_item("fast_seconds", s.fast_seconds)?;
+        d.set_item("zero_root_seconds", self.st.scratch_zero_seconds())?;
+        d.set_item("pass_visits", self.st.scratch.visits)?;
         d.set_item("iterations", self.st.iteration)?;
         d.set_item("stopped", true)?;
         Ok(d)

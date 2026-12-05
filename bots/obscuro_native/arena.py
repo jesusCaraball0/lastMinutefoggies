@@ -7,6 +7,7 @@ import argparse
 from dataclasses import asdict
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import resource
 import sys
@@ -49,6 +50,8 @@ def main(argv=None):
     p.add_argument('--max-nodes', type=int, default=250000)
     p.add_argument('--telemetry', type=Path, required=True)
     args = p.parse_args(argv)
+    # Over the state cap, advance a random subset instead of forfeiting.
+    os.environ.setdefault('OBSCURO_BELIEF_SAMPLE', '1')
     if sys.stdin.readline().strip() != 'fow':
         raise ValueError('Expected fow wire header')
     color, base, increment = sys.stdin.readline().split()

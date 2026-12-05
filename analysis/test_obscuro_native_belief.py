@@ -117,3 +117,56 @@ class NativeBeliefTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SampledBeliefOnCapTests(unittest.TestCase):
+    """Arena opt-in: over the state cap, advance a random parent subset."""
+
+    def setUp(self):
+        import os
+        self._old = os.environ.get('OBSCURO_BELIEF_SAMPLE')
+        os.environ['OBSCURO_BELIEF_SAMPLE'] = '1'
+
+    def tearDown(self):
+        import os
+        if self._old is None:
+            os.environ.pop('OBSCURO_BELIEF_SAMPLE', None)
+        else:
+            os.environ['OBSCURO_BELIEF_SAMPLE'] = self._old
+
+    def test_capped_belief_stays_consistent_and_bounded(self):
+        from analysis.obscuro_state_belief import SAMPLED_PROVENANCE
+        sampled, cap = 0, 3000
+        for seed in range(6):
+            path = random_game(seed, 40)
+            for side in (True, False):
+                board, belief = FowBoard(), NativeStateBelief.initial(side, max_states=cap)
+                reps = Counter({position_key(board): 1})
+                for uci in path:
+                    own = board.turn == side
+                    board.push_uci(uci)
+                    reps[position_key(board)] += 1
+                    if outcome(board, reps):
+                        break
+                    view = observation(board, side)
+                    belief = belief.advance(view, own_action=uci if own else None)
+                    self.assertLessEqual(belief.size, cap)
+                    for i in range(min(belief.size, 20)):  # kept states explain the view
+                        self.assertEqual(observation(FowBoard(belief.record(i).fen), side), view)
+                    sampled += belief.provenance == SAMPLED_PROVENANCE
+        self.assertGreater(sampled, 0)
+
+    def test_exact_replay_recovers_the_exact_belief(self):
+        path = random_game(2, 40)  # overflows by ply 13, exact set then has 39 states
+        board, exact = FowBoard(), NativeStateBelief.initial(True, max_states=10**6)
+        capped = NativeStateBelief.initial(True, max_states=3000)
+        for uci in path[:13]:
+            own = board.turn
+            board.push_uci(uci)
+            view = observation(board, True)
+            exact = exact.advance(view, own_action=uci if own else None)
+            capped = capped.advance(view, own_action=uci if own else None)
+        self.assertIsNotNone(capped.anchor)
+        self.assertLess(capped.size, exact.size)
+        replayed = NativeStateBelief._exact_replay(capped.anchor, capped.trail)
+        self.assertEqual(replayed.size(), exact.size)

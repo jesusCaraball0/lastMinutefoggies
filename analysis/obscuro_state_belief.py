@@ -9,6 +9,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
+import os
 import chess
 from referee import fow_moves, observation, outcome, position_key
 from analysis.obscuro_chess_game import (ExactBelief, ChessHistory, ResourceLimit,
@@ -328,6 +329,9 @@ class ExactStateBelief:
 
 
 
+SAMPLED_PROVENANCE = 'sampled-subset-after-state-cap'
+
+
 class NativeStateBelief:
     """``ExactStateBelief`` backed by ``fow_rust.CourseStateBelief``.
 
@@ -387,17 +391,92 @@ class NativeStateBelief:
             out.append(self.record(j))
         return out
 
+    # Sampled-belief recovery: the last exact belief before the first cap
+    # overflow and the transitions since (set on beliefs derived from it).
+    anchor = None
+    trail = ()
+
+    def _step(self, view, own_action, rng):
+        """One transition; on the memory cap, advance a uniform random subset
+        of parents sized (from a probe) so its successors fill the cap.
+        Returns (native or 'empty', sampled)."""
+        result = self._native.advance(view, own_action)
+        if result != 'limit':
+            return result, False
+        if os.environ.get('OBSCURO_BELIEF_SAMPLE') != '1':  # the arena opts in
+            raise ResourceLimit('Exact feasible-state limit exceeded; no support truncation performed')
+        n = self.size
+        probe_n = min(n - 1, 256)
+        probe = self._native.subsample(rng.sample(range(n), probe_n)).advance(view, own_action)
+        ratio = (probe.size() if probe not in ('limit', 'empty') else (self.max_states if probe == 'limit' else 0)) / max(probe_n, 1)
+        keep = min(n - 1, int(.8 * self.max_states / ratio) if ratio > 0 else n - 1)
+        while result == 'limit':
+            if keep < 1:
+                raise ResourceLimit('State cap too small to advance even one sampled parent')
+            result = self._native.subsample(rng.sample(range(n), keep)).advance(view, own_action)
+            keep //= 2
+        return result, True
+
+    @staticmethod
+    def _exact_replay(anchor, trail):
+        """The exact belief after `trail` from the exact `anchor`, computed in
+        parent chunks (later observations prune each chunk) and merged with
+        deduplication. None if some lineage or the union exceeds the cap."""
+        native = anchor._native
+        chunk = max(1, anchor.max_states // 40)
+        pending = [list(range(i, min(i + chunk, anchor.size))) for i in range(0, anchor.size, chunk)]
+        survivors = []
+        while pending:
+            part = pending.pop()
+            current = native.subsample(part)
+            for view, action in trail:
+                current = current.advance(view, action)
+                if current in ('limit', 'empty'):
+                    break
+            if current == 'limit':
+                if len(part) == 1:
+                    return None
+                pending += [part[:len(part)//2], part[len(part)//2:]]
+            elif current != 'empty':
+                survivors.append(current)
+        if not survivors:
+            return 'empty'
+        return survivors[0].merge(survivors[1:])
+
     def advance(self, view, *, own_action=None, ongoing=True):
+        import random as _random
         if ongoing is not True:
             raise ValueError('Native belief models ongoing play only; use ExactStateBelief.advance_reference')
         view = _view(view)
-        result = self._native.advance(view, own_action)
-        if result == 'limit':
-            raise ResourceLimit('Exact feasible-state limit exceeded; no support truncation performed')
+        sampled_before = self.provenance == SAMPLED_PROVENANCE
+        rng = _random.Random(self.size * 1000003 + len(self.current_private.events))
+        result, cut = self._step(view, own_action, rng)
+        anchor = self.anchor if sampled_before else (self if cut else None)
+        trail = self.trail + ((view, own_action),) if (sampled_before or cut) else ()
+        provenance = SAMPLED_PROVENANCE if anchor is not None else self.provenance
+        if result == 'empty' and anchor is not None:
+            # Every kept state was contradicted: recompute the exact current
+            # belief from the last exact one; if it fits, we are exact again.
+            exact = self._exact_replay(anchor, trail)
+            if exact not in (None, 'empty'):
+                result, anchor, trail, provenance = exact, None, (), anchor.provenance
+            else:
+                for attempt in range(1, 6):  # sampled re-derivation
+                    rng = _random.Random(attempt * 7919 + len(trail))
+                    current = anchor
+                    for v, a in trail:
+                        current, _ = current._step(v, a, rng)
+                        if current == 'empty':
+                            break
+                        current = NativeStateBelief(self.perspective, current, None, self.max_states, SAMPLED_PROVENANCE)
+                    if current != 'empty':
+                        result = current._native
+                        break
         if result == 'empty':
             raise InconsistentObservation('No feasible state after private observation')
         private = self.current_private
         if own_action is not None:
             private = private.act(own_action)
-        return NativeStateBelief(self.perspective, result, private.observe(view),
-                                 self.max_states, self.provenance)
+        out = NativeStateBelief(self.perspective, result, private.observe(view), self.max_states, provenance)
+        out.anchor, out.trail = anchor, trail
+        return out

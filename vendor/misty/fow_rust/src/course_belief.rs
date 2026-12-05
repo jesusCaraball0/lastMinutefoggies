@@ -476,6 +476,7 @@ impl Pos {
     }
 }
 
+#[derive(Clone)]
 struct CState {
     pos: Pos,
     path: Box<[u16]>,
@@ -666,6 +667,51 @@ impl CourseStateBelief {
 
     fn size(&self) -> usize {
         self.states.len()
+    }
+
+    /// Union of beliefs at the same ply (same perspective and side to move),
+    /// deduplicated like `advance` (one state per position and repetition
+    /// multiset, keeping the smallest history). `None` if over `max_states`.
+    fn merge(&self, others: Vec<PyRef<'_, CourseStateBelief>>) -> PyResult<Option<Self>> {
+        let mut merged: FxHashMap<(PosHash, Box<[(u32, u32)]>), CState> = FxHashMap::default();
+        for b in std::iter::once(self).chain(others.iter().map(|o| &**o)) {
+            if b.turn_white != self.turn_white || b.perspective != self.perspective
+                || !Arc::ptr_eq(&b.table, &self.table) {
+                return Err(pyo3::exceptions::PyValueError::new_err("merge needs beliefs at the same ply"));
+            }
+            for st in &b.states {
+                let k = (st.pos.hash_key(), multiset(&st.rel));
+                match merged.get_mut(&k) {
+                    Some(prev) => {
+                        if history_cmp(&st.path, &prev.path) == std::cmp::Ordering::Less {
+                            *prev = st.clone();
+                        }
+                    }
+                    None => {
+                        merged.insert(k, st.clone());
+                        if merged.len() > self.max_states {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(CourseStateBelief { perspective: self.perspective, max_states: self.max_states,
+                                    turn_white: self.turn_white, states: merged.into_values().collect(),
+                                    table: self.table.clone(), order: Default::default() }))
+    }
+
+    /// A belief holding only the given states (internal indices, any order).
+    /// Used when the exact successor set would exceed the memory cap: the
+    /// caller keeps a uniform random subset of parents and advances that.
+    fn subsample(&self, indices: Vec<usize>) -> PyResult<Self> {
+        if indices.is_empty() || indices.iter().any(|&i| i >= self.states.len()) {
+            return Err(pyo3::exceptions::PyValueError::new_err("subsample indices out of range"));
+        }
+        let states = indices.into_iter().map(|i| self.states[i].clone()).collect();
+        Ok(CourseStateBelief { perspective: self.perspective, max_states: self.max_states,
+                               turn_white: self.turn_white, states, table: self.table.clone(),
+                               order: Default::default() })
     }
 
     /// Key-order index of the state with this FEN and repetition positions.

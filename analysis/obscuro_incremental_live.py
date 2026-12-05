@@ -196,7 +196,8 @@ class IncrementalChessSession:
         from analysis.obscuro_workers import GrowingWorkerError
         elapsed0 = (time.monotonic_ns()-started)/10**9
         status = tree.search(engine, self._native_evaluators(), elapsed0,
-                             budget*.9, budget, budget, iterations, max(iterations*100, 1000),
+                             budget*float(os.environ.get('OBSCURO_EXPAND_FRACTION', '.9')), budget, budget,
+                             iterations, max(iterations*100, 1000),
                              None if labels is None else (iset, len(labels)),
                              int(os.environ.get('OBSCURO_NATIVE_OUTSTANDING', '0')))
         cache = {}

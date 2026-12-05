@@ -497,3 +497,52 @@ root optimizer state and selections over 150 iterations. Step time on a
 443k-node tree: 29.6 ms against 47.8 ms. Benchmark: 408,118 nodes per
 decision (up to 580,787), 1,187 solver iterations (was 695), peak RSS 1.9 GB.
 
+
+## Matches against Misty — December 5, 2026
+
+Setup: `python -m experiments.obscuro.match --roster
+experiments/obscuro/rosters/rust-obscuro-vs-misty-original.json --pairs N
+--seed S --base-time 3600 --increment 0 --workers 1`. Both bots search a flat
+5 s per move, as in the paper's AI-vs-AI matches (footnote 20: the stated time
+is the main search loop, without a game clock). The opponent is Misty v1.6 at
+9790a19, the last commit before "integrate obscuro repr" (6a65ea0), run from
+its own worktree with its own `fow_rust` build. 6a65ea0 added strict
+initialize-once and shared-infoset checks to Misty's tree; with them Misty
+crashed in 4 of 6 games as White ("Initialized infoset has inconsistent
+expansion action set", then "Shared infoset has inconsistent owner/action
+set"). `FOW_MISTY_LEGACY_SEED=1` restores the first of those on the current
+tree; the genuine old checkout covers both.
+
+Fixes found by the matches:
+
+1. **Forfeit on time with a big belief.** The arena logged
+   `len(belief.histories)`, which builds a record for every state: about 190 s
+   at 1.9M states. It now logs `belief.size`. The search budget is also capped
+   at `remaining/20 + 0.8*increment`, so a 5 s budget cannot flag at 3+2.
+2. **C.2 gift scale.** Alternates are conditional values at the opponent root
+   J, but the reach gift subtracted from them was an unnormalized CFV
+   difference at the ancestor J', which carries the old root weight times our
+   reach (about 0.13 in the inspected position). Gifts were about 8x too
+   small, so after an opponent blunder in the old tree the alternate stayed
+   near +0.9 and most margins were badly negative. Gift terms are now divided
+   by J''s counterfactual reach normalizer (Rust `retain` and the Python
+   `estimated_reach_gift`/`partial_reach_gift`); the example alternate goes
+   from 0.859 to about 0.47, the value at J' before the mistake. The fixture
+   tests that pinned the old scale were updated.
+3. **C.1 coverage on carryover.** New roots were topped up by the number of
+   retained histories, not distinct states; duplicates left possible states
+   out of the solve (for example 2,282 of 3,601 covered with no sampling).
+   `represented_count` now counts distinct states on both belief backends.
+4. **Belief over the memory cap.** The exact belief passed the 3.27M-state cap
+   (3.5 GB) in 2 of 4 games and the arena forfeited. With
+   `OBSCURO_BELIEF_SAMPLE=1` (set by the arena) an overflowing step advances a
+   uniform random subset of parents sized from a probe to fill the cap. If the
+   sampled belief later empties, the exact belief is recomputed from the last
+   exact one in parent chunks through the transitions since, then merged with
+   deduplication (Rust `subsample`, `merge`); it is exact again when it fits.
+   On replays of all match games at 20k-100k caps, 31 of 32 sides survive.
+
+One loss analyzed (batch 1, ply 16, e5f6): in 9 of 10 possible states SF14
+scores exf6 at +8.4 to +9.8 pawns (depth 8); in the tenth (queen on e7) it
+loses the king. The resolve solve took that gamble; it is not an evaluation
+error.

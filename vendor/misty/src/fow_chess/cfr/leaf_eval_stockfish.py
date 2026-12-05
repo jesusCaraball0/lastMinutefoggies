@@ -465,8 +465,15 @@ class _FaithfulUCIClient:
     """
 
     def __init__(self, path: str, hash_mb: int, threads: int) -> None:
+        # Unbuffered binary pipes with our own line splitter: one os.read
+        # returns many UCI lines, so a reader thread re-acquires the GIL a few
+        # times per search instead of once per `info` line (the per-line
+        # GIL hand-off convoy costs up to the switch interval each time when
+        # solver/expander threads are busy).
         self.p = subprocess.Popen([path], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+                                  stdout=subprocess.PIPE, bufsize=0)
+        self._fd = self.p.stdout.fileno()
+        self._buf = b""
         # Leaf search depth (FOW_SF_LEAF_DEPTH, default 1 = the shipped leaf). Bumping
         # it trades throughput for eval quality — used by the leaf-sensitivity probe
         # to ask whether a deeper leaf changes the engine's move (lab/leaf_sensitivity.py).
@@ -477,7 +484,7 @@ class _FaithfulUCIClient:
         self._leaf_movetime = int(os.environ.get("FOW_SF_LEAF_MOVETIME", "500"))
         self._send("uci")
         self.id = {}
-        for line in self.p.stdout:
+        for line in self._lines():
             parts = line.split()
             if parts[:2] == ["id", "name"]:
                 self.id["name"] = line.strip()[len("id name "):]
@@ -499,10 +506,21 @@ class _FaithfulUCIClient:
         self._multipv = 1
 
     def _send(self, s: str) -> None:
-        self.p.stdin.write(s + "\n"); self.p.stdin.flush()
+        self.p.stdin.write((s + "\n").encode())
+
+    def _lines(self):
+        """Yield decoded output lines, reading the pipe in large chunks."""
+        while True:
+            while b"\n" in self._buf:
+                line, self._buf = self._buf.split(b"\n", 1)
+                yield line.decode() + "\n"
+            chunk = os.read(self._fd, 1 << 16)
+            if not chunk:
+                return
+            self._buf += chunk
 
     def _wait(self, token: str) -> None:
-        for line in self.p.stdout:
+        for line in self._lines():
             parts = line.split()
             if parts and parts[0] == token:
                 return
@@ -528,7 +546,7 @@ class _FaithfulUCIClient:
         self._send(f"go depth {self._leaf_depth}{limit}")
         per_mpv: dict[int, tuple[str | None, str, int]] = {}
         saw_bestmove = False
-        for line in self.p.stdout:
+        for line in self._lines():
             if line.startswith("bestmove"):
                 saw_bestmove = True
                 break

@@ -2643,6 +2643,8 @@ struct EqContribution {
     /// constant leaf value applies to every action (partial-infoset Q-bar).
     leaf_sum: f64,
     leaf_norm: f64,
+    /// Side to move at this infoset's expanded nodes seen in the pass.
+    owner: Option<bool>,
 }
 
 fn eq_collect_frozen(
@@ -2686,6 +2688,7 @@ fn eq_collect_frozen(
     let value: f64 = strategy.iter().zip(&values).map(|(p, v)| p * v).sum();
     let contribution = contributions.entry(iset).or_default();
     contribution.visits += 1;
+    contribution.owner = Some(node.to_move_white);
     if own { contribution.norm += cf_reach; }
     for (i, &key) in node.child_keys.iter().enumerate() {
         let stats = contribution.actions.entry(key).or_default();
@@ -2760,6 +2763,23 @@ fn eq_eval(nodes: &[EqNode], infosets: &[EqInfoset], scope: Option<&FxHashSet<u3
 }
 
 impl EqEngine {
+    /// Same pass without the full-tree topology DFS: owners come from the
+    /// visited nodes themselves. For callers that validate topology on
+    /// publication (NativeGrowingSearch) and periodically re-run the checked pass.
+    fn frozen_pass_trusted(&mut self, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        use pyo3::exceptions::PyValueError;
+        if root_ids.len() != root_weights.len() || root_ids.is_empty()
+            || root_weights.iter().any(|w| !w.is_finite() || *w < 0.0)
+            || root_ids.iter().any(|&r| r as usize >= self.nodes.len()) {
+            return Err(PyValueError::new_err("Nonempty roots require matching finite nonnegative weights"));
+        }
+        let (values, contributions) = self.collect_pass(&root_ids, perspective_white, traverser_white, &root_weights);
+        let owners: FxHashMap<usize, bool> = contributions.iter()
+            .filter_map(|(&i, c)| c.owner.map(|o| (i, o))).collect();
+        eq_apply_frozen(&mut self.infosets, contributions, traverser_white, &owners);
+        Ok(values)
+    }
+
     fn frozen_pass_inner(&mut self, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
         let owners = self.validate_frozen(&root_ids, &root_weights)?;
         let (values, contributions) = self.collect_pass(&root_ids, perspective_white, traverser_white, &root_weights);
@@ -3294,6 +3314,10 @@ impl EqEngine {
 
     /// One aggregate predictive RM+ traverser update. Values are from the frozen
     /// pre-update profile, in traverser POV; leaf storage remains perspective POV.
+    fn equilibrium_pass_frozen_trusted(&mut self, py: Python<'_>, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        py.detach(|| self.frozen_pass_trusted(root_ids, perspective_white, traverser_white, root_weights))
+    }
+
     fn equilibrium_pass_frozen(&mut self, py: Python<'_>, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
         // Pure Rust data: release the GIL so expander threads can build and
         // evaluate children (outside the shared FIFO lock) during the pass.

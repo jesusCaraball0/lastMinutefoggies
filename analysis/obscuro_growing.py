@@ -405,6 +405,10 @@ class NativeGrowingSearch:
             if key in self._turn and self._turn[key] != status:
                 raise ValueError('Private history must determine move/public termination status')
             if commit:
+                undo = getattr(self, '_undo', None)
+                if undo is not None:
+                    undo.append((key, (player, events), key in self._identity,
+                                 (player, events) in self._reverse, key in self._turn))
                 self._identity[key], self._reverse[(player, events)], self._turn[key] = events, key[1], status
 
     def _infoset(self, player, info):
@@ -567,7 +571,11 @@ class NativeGrowingSearch:
             current = self._fpolicy if self._fpolicy is not None else _LazyPolicy(self)
             pass_weights = weights if player == 0 or self.plain else [1.0]*len(self.roots)
             self._mark_seen(player, pass_weights, current)
-            values = self.engine.equilibrium_pass_frozen(list(self.roots), True, player == 0, pass_weights)
+            # Publication validates topology; re-run the fully checked pass
+            # (whole-tree DFS) periodically as a safety net.
+            checked = self.iteration % 64 == 0 or not hasattr(self.engine, 'equilibrium_pass_frozen_trusted')
+            values = (self.engine.equilibrium_pass_frozen if checked else
+                      self.engine.equilibrium_pass_frozen_trusted)(list(self.roots), True, player == 0, pass_weights)
             self._fpolicy = None
         if not self.plain:
             self._last_margins = [value+alt for value, alt in zip(values, self._falternate)]
@@ -768,13 +776,24 @@ class NativeGrowingSearch:
                     raise ValueError('Expansion must record exactly the actor own action')
         # Identity collisions among NEW children also need checking before any
         # native mutation. A temporary dictionary is cheap relative to a bad game.
-        identities, reverse, turns = dict(self._identity), dict(self._reverse), dict(self._turn)
+        # Undo log instead of copying the whole identity maps (O(tree) per
+        # publication): every child already passed against the existing maps,
+        # so a failure here can only come from a collision among new children.
+        self._undo = []
         try:
             for child in children:
                 self._validate_identity(child.node, child.evidence, child.boundary_actor, commit=True)
         except Exception:
-            self._identity, self._reverse, self._turn = identities, reverse, turns
+            for key, rkey, had_identity, had_reverse, had_turn in reversed(self._undo):
+                if not had_identity:
+                    self._identity.pop(key, None)
+                if not had_reverse:
+                    self._reverse.pop(rkey, None)
+                if not had_turn:
+                    self._turn.pop(key, None)
             raise
+        finally:
+            self._undo = None
         native_children = []
         for child in children:
             n = child.node

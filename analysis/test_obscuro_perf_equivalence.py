@@ -132,3 +132,26 @@ class NativeLeafValueRegression(unittest.TestCase):
         self.assertTrue(any(v != 0 for v in expected))
         for a, b in zip(native, expected):
             self.assertAlmostEqual(a, b, places=12)
+
+
+class TrustedPassEquivalence(unittest.TestCase):
+    def test_trusted_and_checked_frozen_passes_update_identically(self):
+        a = SolverFastPathEquivalence()._search(True)
+        b = SolverFastPathEquivalence()._search(True)
+        for _ in range(25):
+            a.step(); a.expand_next()
+            b.step(); b.expand_next()
+        self.assertEqual(a.nodecount, b.nodecount)
+        for _ in range(5):
+            w = a.root_weights_float()
+            for player in (True, False):
+                weights = w if player else [1.0]*len(a.roots)
+                va = a.engine.equilibrium_pass_frozen(list(a.roots), True, player, weights)
+                vb = b.engine.equilibrium_pass_frozen_trusted(list(b.roots), True, player, weights)
+                self.assertEqual(va, vb)
+        for key, labels in a.actions.items():
+            keys = list(range(len(labels)))
+            ia, ib = a.infosets[key], b.infosets[key]
+            self.assertEqual(a.engine.current_strategy(ia, keys), b.engine.current_strategy(ib, keys))
+            self.assertEqual([a.engine.regret_get(ia, k) for k in keys], [b.engine.regret_get(ib, k) for k in keys])
+            self.assertEqual(a.engine.conditional_values(ia, keys), b.engine.conditional_values(ib, keys))

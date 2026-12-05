@@ -144,6 +144,8 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 5: vectorized root optimizers, incremental New-marking | 6,206 | 6,259 | 905 | 595 | 154.8 | 3.4 |
 | Fix 6: evaluator scores only nonterminal children; trusted child histories | 7,277 | 7,235 | 845 | 560 | 181.6 | 4.0 |
 | Fix 7: native C.4 conditional values + **leaf-value bug fix** | 10,266 | 10,138 | 860 | 503 | 268.6 | 7.2 |
+| Fix 8a: bulk unbuffered UCI reads | 10,859 | 10,586 | 846 | 521 | 284.2 | 6.2 |
+| Fix 8: trusted native pass + undo-log publication | 9,723 | 9,367 | 839 | 498 | 250.6 | 6.6 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -220,3 +222,16 @@ computed under the strategy profile that pass used (u(x^t, y^t | I, a)).
 
 Turn overhead is now visible: the exact audit snapshot and receipts after the
 search add about 1.0–1.4 s, and subgame setup up to 0.8 s. The next fix targets those.
+
+**Fix 8 (neutral, within run-to-run noise of about ±10%).** Three smaller
+changes: the SF14 client reads stdout through an unbuffered pipe in chunks
+instead of line by line (8a); the native frozen pass gets a trusted variant
+that skips per-pass ownership revalidation (the checked pass still runs every
+64th iteration, and a test checks the two agree); and publishing an expansion
+records an undo log instead of copying the identity dictionaries. None moved
+node counts beyond noise. Profiling with 3 workers at ply 14 shows why: each
+expansion spends about 37 ms in `ChessExpander` (7 ms of it in SF14
+`children_for`, the rest Python child construction), 11 ms in
+`publish_expansion` under the lock, and about 2.5 ms waiting for the lock.
+Solver steps cost 1.5 ms. The limit is now Python per-node work and the GIL,
+not the solver, so further big gains need tree growth and expansion in Rust.

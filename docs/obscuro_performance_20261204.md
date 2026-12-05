@@ -141,6 +141,8 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 2: one-parse child construction with bitboard observations | 4,565 | 4,320 | 1,914 | 722 | 103.4 | 2.6 |
 | Fix 3: release the GIL during native solver passes | 5,088 | 4,801 | 1,232 | 642 | 115.4 | 2.8 |
 | Fix 4: Misty's byte-identical lean UCI client for SF14 | 5,893 | 5,620 | 891 | 396 | 139.4 | 4.0 |
+| Fix 5: vectorized root optimizers, incremental New-marking | 6,206 | 6,259 | 905 | 595 | 154.8 | 3.4 |
+| Fix 6: evaluator scores only nonterminal children; trusted child histories | 7,277 | 7,235 | 845 | 560 | 181.6 | 4.0 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -174,3 +176,21 @@ byte-parity gate). I rechecked it here: 800 MultiPV parent evaluations along 20
 random games gave identical results from both clients. The lean client now
 reports `id name` (for the SF14 identity check) and supports `configure` (for
 the pinned `EvalFile`). Telemetry identity records `uci_client`.
+
+**Fix 5.** The 256 Resolve (exit/play) PRM+ minimizers and the Maxmargin PRM+
+are now one numpy-vectorized object (`_VectorRootRMs`) with the same update;
+a test checks it against `_PredictiveRM` to 1e-12 over 300 random iterations.
+`_mark_seen` (Fig. 11's New flag) walks each New node up to its root instead of
+traversing the whole tree twice per iteration, and fetches only the policies it
+needs. A test compares it with the full traversal at every pass of 40
+solver/expansion rounds, for both colours.
+
+**Fix 6.** `ChessEvaluator.children` re-pushed every child and recomputed its
+outcome and repetition key, which the expander had already done. The new
+`children_for` takes the expander's nonterminal children and returns the same
+SF14 values (castling adaptation and strict fallback unchanged). Child private
+histories are appended through a trusted constructor, so earlier events are not
+re-checked for every child, and child FENs are assembled from the already
+computed placement (the equivalence test checks FEN equality). Per-expansion
+worker time fell from about 70 ms to about 30 ms. Raw MultiPV depth 1 in SF14
+costs only about 0.6 ms; the rest was Python.

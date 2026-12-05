@@ -114,6 +114,31 @@ class ChessEvaluator:
             self._children[key] = result
         return dict(self._children[key])
 
+    def children_for(self, board, side, nonterminal):
+        """Parent MultiPV values for the caller's NONTERMINAL children only.
+
+        Same values as children(): the caller (ChessExpander) has already
+        classified referee terminals with the full repetition history, so the
+        per-child push/outcome/key recomputation here is skipped.
+        ``nonterminal`` is a sequence of (uci, child_board) pairs."""
+        self.batch_count += 1
+        raw = self._eval.evaluate_children(board, side)
+        result = {}
+        for uci, child in nonterminal:
+            move = chess.Move.from_uci(uci)
+            if move in raw:
+                result[uci] = Fraction(str(raw[move]))
+            elif board.is_castling(move) and child.is_valid():
+                before = self._eval.fallback_count
+                score = self._eval.evaluate(child, side)
+                if self._eval.fallback_count != before:
+                    raise RuntimeError('SF14 failed evaluating a nonterminal FoW castling child')
+                self.castling_child_queries += 1
+                result[uci] = Fraction(str(score))
+            else:
+                result[uci] = self._fallback(child, side)
+        return result
+
     def identity(self):
         return dict(name=self.name, binary_sha256=self.binary_sha256,
                     network_sha256=self.network_sha256,
@@ -133,6 +158,8 @@ class _PeerLease:
         return self.entry[0](board, side)
     def children(self, board, side):
         return self.entry[0].children(board, side)
+    def children_for(self, board, side, nonterminal):
+        return self.entry[0].children_for(board, side, nonterminal)
     def identity(self):
         return self.entry[0].identity()
     def close(self):

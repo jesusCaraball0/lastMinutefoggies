@@ -11,6 +11,8 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from fractions import Fraction
 import importlib
+
+import chess
 import math
 import random
 from types import MappingProxyType
@@ -74,6 +76,13 @@ def _child_histories(record, perspective):
     from referee import fow_moves, outcome, position_key
     from analysis.obscuro_chess_game import _GAME_OVER
     from analysis.obscuro_state_belief import _state_observation, _board_fen, _successor_record
+    from analysis.obscuro_reuse import PrivateEvent
+    def extend(private, kind, value):
+        # Trusted append: the parent history was validated; skip re-checking
+        # every earlier event's type on each child (O(game length) per child).
+        new = object.__new__(PrivateHistory)
+        object.__setattr__(new, 'events', private.events + (PrivateEvent(kind, value),))
+        return new
     parent = record.board()
     actor = 0 if parent.turn == perspective else 1
     counts = Counter(record.positions)
@@ -84,9 +93,9 @@ def _child_histories(record, perspective):
         board = parent.copy(stack=False)
         board.push(move)
         private = list(record.private)
-        private[actor] = private[actor].act(action)
+        private[actor] = extend(private[actor], 'own_action', action)
         for player in (0, 1):
-            private[player] = private[player].observe(_state_observation(board, colors[player]))
+            private[player] = extend(private[player], 'observation', _state_observation(board, colors[player]))
         placement = _board_fen(board)
         key = position_key(board, board_fen=placement)
         counts[key] += 1
@@ -94,7 +103,10 @@ def _child_histories(record, perspective):
         counts[key] -= 1
         if result is not None:
             private = [p if p.events[-1].value == _GAME_OVER else p.observe(_GAME_OVER) for p in private]
-        child = _successor_record(record.history + '/' + action, board.fen(en_passant='fen'),
+        ep = chess.SQUARE_NAMES[board.ep_square] if board.ep_square is not None else '-'
+        fen = '%s %s %s %s %d %d' % (placement, 'w' if board.turn else 'b', board.castling_xfen(),
+                                     ep, board.halfmove_clock, board.fullmove_number)
+        child = _successor_record(record.history + '/' + action, fen,
                                   tuple(private), record.positions + (key,))
         out.append((action, child, board, result))
     return out
@@ -117,10 +129,17 @@ class ChessExpander:
             raise ValueError('Cannot expand a referee-terminal history')
         expanded = _child_histories(record, self.perspective)
         actions = tuple(a for a, *_ in expanded)
+        targeted = getattr(self.evaluator, 'children_for', None)
         batch = getattr(self.evaluator, 'children', None)
-        values = batch(board.copy(stack=False), self.perspective) if callable(batch) else None
-        if values is not None and set(values) != set(actions):
-            raise ValueError('Parent evaluator must cover every FoW-legal action')
+        if callable(targeted):
+            nonterminal = [(a, b) for a, _, b, result in expanded if result is None]
+            values = targeted(board.copy(stack=False), self.perspective, nonterminal)
+            if set(values) != {a for a, _ in nonterminal}:
+                raise ValueError('Parent evaluator must cover every nonterminal FoW-legal action')
+        else:
+            values = batch(board.copy(stack=False), self.perspective) if callable(batch) else None
+            if values is not None and set(values) != set(actions):
+                raise ValueError('Parent evaluator must cover every FoW-legal action')
         children, records = [], {}
         for action, child, next_board, result in expanded:
             if result is not None:
@@ -208,6 +227,58 @@ def _sample(actions, weights, rng):
     return actions[-1]
 
 
+class _LazyPolicy(dict):
+    """Current float policy fetched per infoset on first use (one pass only)."""
+    def __init__(self, search):
+        super().__init__()
+        self.search = search
+
+    def __missing__(self, key):
+        labels = self.search.actions[key]
+        value = dict(zip(labels, self.search.engine.current_strategy(self.search.infosets[key], list(range(len(labels))))))
+        self[key] = value
+        return value
+
+
+class _VectorRootRMs:
+    """Figure 9 line 22 / Figure 10 root optimizers, vectorized over the J roots.
+
+    Per J, a two-action (exit, play) PRM+ controls Resolve entry; one PRM+ over
+    J is Maxmargin's root. Same update as _PredictiveRM (regret-matching on
+    regret + last instantaneous regret, positive-part cumulative regret)."""
+    def __init__(self, n):
+        import numpy as np
+        self.np = np
+        self.r = np.zeros((n, 2)); self.last = np.zeros((n, 2))
+        self.mm_r = np.zeros(n); self.mm_last = np.zeros(n)
+
+    def enter(self):
+        np = self.np
+        pos = np.maximum(0.0, self.r + self.last)
+        total = pos.sum(axis=1)
+        safe = np.where(total > 0, total, 1.0)
+        return np.where(total > 0, pos[:, 1] / safe, 0.5)
+
+    def maxmargin(self):
+        np = self.np
+        pos = np.maximum(0.0, self.mm_r + self.mm_last)
+        total = pos.sum()
+        return pos / total if total > 0 else np.full(len(pos), 1.0 / len(pos))
+
+    def update(self, margins):
+        np = self.np
+        margins = np.asarray(margins, dtype=float)
+        if not np.all(np.isfinite(margins)):
+            raise ValueError("Finite utility per root action required")
+        enter = self.enter()
+        expected = enter * margins  # exit utility is 0 after the alternate shift
+        self.last = np.stack((-expected, margins - expected), axis=1)
+        self.r = np.maximum(0.0, self.r + self.last)
+        p = self.maxmargin()
+        self.mm_last = margins - float(p @ margins)
+        self.mm_r = np.maximum(0.0, self.mm_r + self.mm_last)
+
+
 class NativeGrowingSearch:
     """One mutable native continuation, fixed gadget roots, alternating growth.
 
@@ -243,6 +314,7 @@ class NativeGrowingSearch:
             raise ResourceLimit('Initial historical model exceeds node limit')
         self.evidence = self.base.evidence_map()
         self._parents = {e.child: n.history for n in self.nodes.values() for e in n.edges}
+        self._edge_info = {e.child: (e.action, e.probability) for n in self.nodes.values() for e in n.edges}
         self.boundary_actors = partial.boundary_map()
         self.policies = self.base.policy_map()
         self.seed, self.rng = seed, random.Random(seed)
@@ -268,8 +340,7 @@ class NativeGrowingSearch:
             self.roots = tuple(self.engine.add_chance_node([float(p) for _, p in g.chance],
                 [self.node_ids[h] for h, _ in g.chance]) for g in self.groups)
             self.alpha = dict(resolve_distribution(self.groups).alpha)
-            self._resolve = {g.infoset: _PredictiveRM(('exit', 'play')) for g in self.groups}
-            self._maxmargin = _PredictiveRM(tuple(g.infoset for g in self.groups))
+            self._roots = _VectorRootRMs(len(self.groups))
         active_policy = {key: self.policies[key] for key in self.actions}
         if initial_policy is not None:
             if set(initial_policy) != set(active_policy):
@@ -376,7 +447,10 @@ class NativeGrowingSearch:
     def root_policies(self):
         if self.plain:
             return None, None
-        return ({j: rm.policy()['play'] for j, rm in self._resolve.items()}, self._maxmargin.policy())
+        enter, maximum = self._roots.enter(), self._roots.maxmargin()
+        keys = tuple(g.infoset for g in self.groups)
+        return ({j: _simplex(('exit', 'play'), (1-float(e), float(e)))['play'] for j, e in zip(keys, enter)},
+                _simplex(keys, tuple(float(m) for m in maximum)))
 
     def root_weights(self):
         if self.plain:
@@ -392,15 +466,49 @@ class NativeGrowingSearch:
             return [float(w) for w in self._plain_weights]
         if 'root_policies' in self.__dict__:  # instance override (diagnostics/tests)
             return [float(w) for w in self.root_weights()]
-        enters = [rm.policy_float()[1] for rm in (self._resolve[g.infoset] for g in self.groups)]
-        maximum = self._maxmargin.policy_float()
-        pmax = max(enters)
-        return [pmax*a*e+(1-pmax)*m for a, e, m in zip(self._falpha, enters, maximum)]
+        enters, maximum = self._roots.enter(), self._roots.maxmargin()
+        pmax = float(enters.max())
+        return (pmax*self._roots.np.asarray(self._falpha)*enters+(1-pmax)*maximum).tolist()
 
     def root_pmax_float(self):
-        return None if self.plain else max(self._resolve[g.infoset].policy_float()[1] for g in self.groups)
+        return None if self.plain else float(self._roots.enter().max())
 
     def _mark_seen(self, player, weights, policy):
+        """Figure 11 line 2: clear New on nodes this pass reaches.
+
+        Only New nodes can change state, so walk each one up to its frontier
+        root instead of traversing the whole tree. Reached iff every edge on
+        its path is the exploring player's, has positive chance, or has
+        positive opponent current probability, and its root start weight > 0."""
+        if not self.new:
+            return
+        if self.plain:
+            start = dict(zip((h for h, _ in self.base.root_weights), weights))
+        else:
+            start = {h: p*w for chance, w in zip(self._fchance, weights) for h, p in chance}
+        edge = self._edge_info
+        reached = {}
+        def ok(h):
+            if h in reached:
+                return reached[h]
+            parent = self._parents.get(h)
+            if parent is None:
+                result = start.get(h, 0) > 0
+            else:
+                n = self.nodes[parent]
+                action, probability = edge[h]
+                if n.role == 'chance':
+                    result = probability > 0 and ok(parent)
+                else:
+                    actor = 0 if n.role == 'us' else 1
+                    result = (actor == player or policy[(actor, n.infosets[actor])][action] > 0) and ok(parent)
+            reached[h] = result
+            return result
+        for h in [h for h in self.new if ok(h)]:
+            self.new.discard(h)
+
+    def _mark_seen_full(self, player, weights, policy):
+        """Reference whole-tree traversal (kept for equivalence tests)."""
         def visit(h):
             self.new.discard(h)
             n = self.nodes[h]
@@ -430,16 +538,13 @@ class NativeGrowingSearch:
         state is updated (live hot path); exact receipts are built on demand."""
         weights = self.root_weights_float()
         for player in (0, 1):
-            current = self.current_policy_float()
+            current = self._fpolicy if self._fpolicy is not None else _LazyPolicy(self)
             pass_weights = weights if player == 0 or self.plain else [1.0]*len(self.roots)
             self._mark_seen(player, pass_weights, current)
             values = self.engine.equilibrium_pass_frozen(list(self.roots), True, player == 0, pass_weights)
             self._fpolicy = None
         if not self.plain:
-            margins = [value+alt for value, alt in zip(values, self._falternate)]
-            self._maxmargin.update(margins)
-            for g, margin in zip(self.groups, margins):
-                self._resolve[g.infoset].update((0.0, margin))
+            self._roots.update([value+alt for value, alt in zip(values, self._falternate)])
         self.iteration += 1
         self._cache = None
         self.last_values = values
@@ -651,6 +756,7 @@ class NativeGrowingSearch:
             self._fvalue[n.history] = float(n.value_us)
             self.node_ids[n.history] = native_id
             self._parents[n.history] = history
+            self._edge_info[n.history] = (child.action, None)
             self.active.add(n.history)
             self.new.add(n.history)
             if n.role == 'leaf':

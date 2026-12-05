@@ -29,7 +29,9 @@ def prior_choice():
 def gift_example():
     """F08: old q normalizer=.5; base CFV=.1, chosen x CFV=.4.
 
-    The later frontier a has conditional utility .6, so alt=.6-.3=.3.
+    On the conditional scale the gift is (.4-.1)/.5=.6. The later frontier a
+    has conditional utility .6, so alt=.6-.6=0: the value at Q before the
+    opponent's x, which is what we must still guarantee.
     """
     nodes = (HistoryNode('r', 'r', ('U0', 'P0'), 'us', (Edge('A', 'q'), Edge('B', 'other'))),
              HistoryNode('q', 'q', ('fog-q', 'Q'), 'opponent', (Edge('x', 'c'), Edge('y', 'y'))),
@@ -63,15 +65,17 @@ class GiftTests(unittest.TestCase):
         old = gift_example()
         term = estimated_reach_gift(old, ['a']).terms[0]
         self.assertEqual((term.infoset, term.action), ('Q', 'x'))
-        self.assertEqual((term.cfv_us, term.action_cfv_us, term.contribution_us), (F(1, 10), F(2, 5), F(3, 10)))
+        self.assertEqual((term.cfv_us, term.action_cfv_us, term.contribution_us), (F(1, 5), F(4, 5), F(3, 5)))
         group = retained_root_groups(old, ['a'])[0]
-        self.assertEqual(group.alternate_us, F(3, 10))
-        self.assertEqual(-group.alternate_us, F(-3, 10))  # Opponent exit utility.
+        self.assertEqual(group.alternate_us, 0)
+        self.assertEqual(-group.alternate_us, 0)  # Opponent exit utility.
 
-    def test_gift_is_not_a_conditional_value_advantage(self):
+    def test_gift_is_a_conditional_value_advantage(self):
+        # Same scale as the conditional alternate it lowers; the raw CFV
+        # advantage (3/10) is shrunk by the J' reach normalizer.
         old = gift_example()
-        self.assertEqual(estimated_reach_gift(old, ['a']).value_us, F(3, 10))
-        self.assertNotEqual(estimated_reach_gift(old, ['a']).value_us, F(4, 5)-F(1, 5))
+        self.assertEqual(estimated_reach_gift(old, ['a']).value_us, F(4, 5)-F(1, 5))
+        self.assertNotEqual(estimated_reach_gift(old, ['a']).value_us, F(3, 10))
 
     def test_positive_part_is_applied_per_ancestor(self):
         nodes = (HistoryNode('r', 'r', ('U0', 'Q1'), 'opponent',
@@ -202,7 +206,7 @@ class ResolveGameTests(unittest.TestCase):
     def test_single_root_exit_is_explicit_and_has_correct_sign(self):
         gadget = build_retained_resolve(gift_example(), ['a'])
         result = gadget.solve()
-        self.assertEqual(result.equilibrium.value, F(3, 10))
+        self.assertEqual(result.equilibrium.value, 0)  # opponent exits at alt=0
         self.assertEqual(result.margin_objective_us, 0)
         self.assertEqual(profile_metrics(result.normal_form.payoffs, result.equilibrium.row,
                                          result.equilibrium.column).nash_gap, 0)

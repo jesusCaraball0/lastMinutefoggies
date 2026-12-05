@@ -1319,7 +1319,13 @@ impl TreeState {
                 let opp = members[&info].iter().find(|&&h| self.nodes[h as usize].role == OPP).copied().unwrap();
                 let label = self.labels.get(&self.nodes[opp as usize].iset)
                     .and_then(|l| l.get(slot)).cloned().unwrap_or_default();
-                terms.push((self.info_strs[info as usize].clone(), label, c, actions[slot]));
+                // Conditional (per-unit-reach) values at J', the same scale as
+                // the conditional alternate at J: an unnormalized CFV gift is
+                // shrunk by the old root weight times our reach and would
+                // barely lower the alternate.
+                let nj: f64 = members[&info].iter().map(|&h| { let r = reach[h as usize]; r.0 * r.1 }).sum();
+                let (c, a) = if nj > 0.0 { (c / nj, actions[slot] / nj) } else { (0.0, 0.0) };
+                terms.push((self.info_strs[info as usize].clone(), label, c, a));
             }
             let rows = hs.iter().map(|&h| { let r = reach[h as usize]; (h, r.0, r.1, r.2) }).collect();
             out.groups.push((self.info_strs[j as usize].clone(), rows, cfv, terms));
@@ -2097,6 +2103,39 @@ impl ObscuroTree {
     /// Use the dense-scratch trusted pass (default) or the engine's own.
     fn set_fast_pass(&mut self, on: bool) {
         self.st.fast_pass = on;
+    }
+
+    /// Debug: per root group, (alternate, alpha, [(fen or "", chance, root value,
+    /// [(our action, value after it)])]) under the engine's current profile.
+    #[allow(clippy::type_complexity)]
+    fn root_debug(&self, engine: &Bound<'_, EqEngine>) -> Vec<(f64, f64, Vec<(String, f64, f64, Vec<(String, f64)>)>)> {
+        let eng = engine.borrow();
+        let st = &self.st;
+        let mut memo: FxHashMap<u32, f64> = FxHashMap::default();
+        fn val(st: &TreeState, eng: &EqEngine, h: u32, memo: &mut FxHashMap<u32, f64>) -> f64 {
+            if let Some(v) = memo.get(&h) { return *v; }
+            let node = &st.nodes[h as usize];
+            let v = if node.children.is_empty() {
+                eng.nodes[node.native as usize].leaf_value
+            } else {
+                let w = if node.role == CHANCE { node.probs.clone() } else { eng.strategy_n(node.iset, node.children.len()) };
+                w.iter().zip(&node.children).map(|(p, &c)| p * val(st, eng, c, memo)).sum()
+            };
+            memo.insert(h, v);
+            v
+        }
+        st.groups.iter().map(|g| {
+            let rows = g.chance.iter().map(|&(h, p)| {
+                let node = &st.nodes[h as usize];
+                let fen = st.record_of(h).map(|r| r.0).unwrap_or_default();
+                let labels = st.labels.get(&node.iset).cloned().unwrap_or_default();
+                let acts = if node.role == US {
+                    node.children.iter().enumerate().map(|(i, &c)| (labels.get(i).cloned().unwrap_or_default(), val(st, &eng, c, &mut memo))).collect()
+                } else { Vec::new() };
+                (fen, p, val(st, &eng, h, &mut memo), acts)
+            }).collect();
+            (g.alternate, g.alpha, rows)
+        }).collect()
     }
 
     fn group_keys(&self) -> Vec<String> {

@@ -199,6 +199,13 @@ class ExactStateBelief:
     def size(self):
         return len(self.histories)
 
+    def represented_count(self, represented):
+        """Number of distinct current states the given records stand for.
+        Several retained histories can reach one state, so this, not the
+        record count, decides how many fresh roots C.1 still has to add."""
+        keys = set(self.state_keys)
+        return len({k for r in represented if (k := course_state_key(r)) in keys})
+
     def sample_roots(self, rng, need, represented):
         """Uniform sample without replacement of states not represented by
         the given records, in key order (C.1 root supplementation)."""
@@ -359,6 +366,11 @@ class NativeStateBelief:
     def histories(self):
         """Every state, materialized (costly: for tests and small beliefs)."""
         return tuple(self.record(i) for i in range(self.size))
+
+    def represented_count(self, represented):
+        """Same as ``ExactStateBelief.represented_count``."""
+        return len({i for r in represented
+                    if (i := self._native.index_of(r.fen, list(relevant_positions(r)))) is not None})
 
     def sample_roots(self, rng, need, represented):
         """Same draw as ``ExactStateBelief.sample_roots`` for the same rng."""

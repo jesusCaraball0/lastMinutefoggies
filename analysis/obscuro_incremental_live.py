@@ -256,6 +256,7 @@ class IncrementalChessSession:
         max_depth, mean_depth, acting = tree.tree_stats()
         phases['commit'] = time.monotonic()-phase_started
         self.last_search_status = dict(sampled_roots=sampled, possible_states=possible,
+            coverage=getattr(self, '_coverage', None),
             phase_seconds=phases, setup_seconds=setup_seconds,
             loop_seconds_including_setup=loop_seconds,
             post_search_seconds=(time.monotonic_ns()-started)/10**9-loop_seconds,
@@ -295,6 +296,7 @@ class IncrementalChessSession:
         if any(not sum((F(c)*F(u) for _, c, u, _ in rows), F(0)) for _, rows, _, _ in rows_by_group):
             reset, current, rows_by_group = 'Opponent root has zero counterfactual reach', [], []
         groups, specs = [], []
+        self._debug_rows = rows_by_group
         for info, rows, cfv, path in sorted(rows_by_group):
             rows = sorted(rows)
             normalizer = sum((F(c)*F(u) for _, c, u, _ in rows), F(0))
@@ -310,8 +312,14 @@ class IncrementalChessSession:
         represented = [_successor_record('#', r[0], (), tuple(r[1]))
                        for r in old_tree.records_of(current) if r is not None]
         possible = belief.size
-        need = max(0, min(self.min_roots, possible)-len(current))
+        # C.1: the subgame must hold min(min_roots, |P|) distinct states.
+        # Count the states the retained histories cover, not the histories:
+        # duplicates would otherwise leave possible states out of the solve.
+        covered = belief.represented_count(represented)
+        need = max(0, min(self.min_roots, possible)-covered)
         sampled = belief.sample_roots(rng, need, represented)
+        self._coverage = dict(retained_histories=len(current), retained_records=len(represented),
+                              covered_states=covered)
         new_roots = []
         for original in sampled:
             record = _singleton(original)
@@ -332,6 +340,7 @@ class IncrementalChessSession:
         retained_specs = [(info, chance, float(g.alternate_us), float(alpha[g.infoset]))
                           for (info, chance), g in zip(specs, groups)]
         new_specs = [spec+(float(alpha[g.infoset]),) for spec, g in zip(new_roots, groups[len(specs):])]
+        self._debug_roots = (groups, alpha, specs, new_roots, current)
         import fow_rust
         state = random.Random(seed).getstate()[1]
         engine = fow_rust.EqEngine(list(state[:624]), state[624])
@@ -358,6 +367,7 @@ class IncrementalChessSession:
             loop_seconds, setup_seconds, len(sampled), possible, retained)
 
     def choose(self, belief, legal_actions, *, iterations=100, budget_seconds=None):
+        self._coverage = None
         if type(iterations) is not int or iterations < 1:
             raise ValueError('Positive solver iteration limit required')
         if budget_seconds is not None and (isinstance(budget_seconds, bool)

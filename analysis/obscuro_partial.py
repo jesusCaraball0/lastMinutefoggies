@@ -19,7 +19,7 @@ from analysis.obscuro_oracle import Chance, Decision, Terminal, rational
 from analysis.obscuro_reuse import (
     BlueprintSnapshot, Reach, NodeEvaluation, InfosetEvaluation, ProfileEvaluation,
 )
-from analysis.obscuro_resolve import GiftTerm, ReachGift, RootGroup, UndefinedBlueprintValue
+from analysis.obscuro_resolve import conditional_gift_term, GiftTerm, ReachGift, RootGroup, UndefinedBlueprintValue
 
 
 def _actor(node, boundary):
@@ -366,13 +366,8 @@ def _gift(profile, histories, evaluation):
     if any(p != paths[0] for p in paths):
         raise ValueError('Opponent root group needs one remembered ancestor sequence')
     infosets = evaluation.infoset_map()
-    terms = []
-    for info, action in paths[0]:
-        value = infosets[(1, info)]
-        action_value = dict(value.action_cfvs_us)[action]
-        terms.append(GiftTerm(info, action, value.cfv_us, action_value,
-                              max(Fraction(0), action_value-value.cfv_us)))
-    return ReachGift(evaluation.profile_id, histories, tuple(terms))
+    terms = tuple(conditional_gift_term(infosets[(1, info)], info, action) for info, action in paths[0])
+    return ReachGift(evaluation.profile_id, histories, terms)
 
 
 def partial_reach_gift(profile, histories):

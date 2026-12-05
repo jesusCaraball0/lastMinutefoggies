@@ -446,9 +446,10 @@ class PrefixReachTests(unittest.TestCase):
         self.assertEqual(downstream.sequence_reach, F(1, 10))  # q * own physical L probability.
         self.assertEqual(downstream.normalizer, F(1, 8))  # chance * ourprefix; excludes q and L.
         gift = partial_reach_gift(p, ('a',))
-        self.assertEqual(gift.value_us, F(3, 8))  # ourprefix scales CFV, q does not.
+        # Conditional scale: CFV advantage 3/8 over the J0 normalizer 1/2.
+        self.assertEqual(gift.value_us, F(3, 4))
         group = next(g for g in partial_retained_root_groups(p, ('a', 'b')) if g.infoset == 'Ja')
-        self.assertEqual((group.opponent_sequence_reach, group.alternate_us), (F(1, 10), F(13, 8)))
+        self.assertEqual((group.opponent_sequence_reach, group.alternate_us), (F(1, 10), F(2)-F(3, 4)))
 
     def test_exact_root_coverage_group_chance_and_common_q_validated(self):
         p = prefixed()

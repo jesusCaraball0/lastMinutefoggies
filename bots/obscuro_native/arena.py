@@ -105,13 +105,17 @@ def main(argv=None):
                         ply += 1
                         print(json.dumps(dict(kind='belief_update', ply=ply,
                             elapsed_seconds=time.monotonic()-belief_started,
-                            states=len(belief.histories), own_transition=own)), file=log, flush=True)
+                            states=belief.size, own_transition=own)), file=log, flush=True)
                 pending.clear()
                 belief_seconds = time.monotonic()-belief_started
                 legal = candidates(tracker.current, side, tracker.rights,
                                    tracker.previous, apply_king_safety=False)[1]
                 available = max(.001, remaining-(time.monotonic()-started)-.1)
-                budget = min(args.search_seconds, available) if args.search_seconds is not None else None
+                # Clock-aware cap (paper 3.4: budget set from remaining clock).
+                # With a generous clock this is the flat --search-seconds; near the
+                # end of a 3+2 game it shrinks so the bot cannot flag.
+                share = max(.05, available/20 + .8*float(increment))
+                budget = min(args.search_seconds, share, available) if args.search_seconds is not None else None
                 result = session.choose(belief, [m.uci() for m in legal],
                     iterations=args.iterations, budget_seconds=budget)
                 print(json.dumps(dict(kind='commit', ply=ply, clock=remaining,

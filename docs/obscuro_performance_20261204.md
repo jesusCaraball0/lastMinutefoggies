@@ -719,3 +719,57 @@ Measured with W=3 and the cap lifted, on Black's moves of a local v2 game (Mac):
   clock, after a 12 s exact attempt.
 - **Node cap 1.5M.** Two full 180+2 games against v2 peaked at 1.4–1.6 GB RSS,
   with beliefs up to 379k states.
+
+## Remaining speed items — December 5, 2026 (v5)
+
+The v1–v4 match (60 games, 180+2, three at once) showed v4 no stronger than v1
+in games without belief stalls, and every version near 400k nodes per move
+under that load. Throughput, not the node cap, limits the search. The four
+remaining items were measured on the same replay as before: the first 16
+decisions of each arena game (`ka7kyuzz` as Black, `u681cfcy` as White), 5 s,
+1.5M node cap, queue cap 256 as in the tournament driver, Mac with nothing
+else running.
+
+| Mean per decision | Black before | Black v5 | White before | White v5 |
+| --- | ---: | ---: | ---: | ---: |
+| Nodes | 1,086k | 1,212k | 762k | 966k |
+| Expansions | 26.5k | 30.1k | 18.9k | 23.7k |
+| Expander busy, s of 9 | 6.7 | 7.8 | 8.0 | 8.7 |
+| Solver iterations | 1,165 | 1,326 | 1,618 | 1,633 |
+| Carryover setup, s (max) | 0.48 (3.6) | 0.19 (0.8) | 0.06 (0.12) | 0.05 (0.11) |
+
+Two runs of the same code differ by about 5% in nodes, so only the larger
+changes are meaningful.
+
+- **Stockfish dominates expansion.** New `sf_seconds` telemetry: 72–75% of
+  expander time is inside Stockfish round trips. A depth-1 all-moves MultiPV
+  call costs 0.36 ms of Stockfish work plus about 15% for the pipe on this Mac.
+  MultiPV over ~29 moves is about 7x a single-PV call; the paper specifies
+  MultiPV depth 1, so it stays.
+- **Item 2, expander feeding.** The solver now hands out work after each
+  player's pass instead of after both, with 1.5x slack per expander. Expanders
+  went from 76–88% to 96–98% busy (except when the node cap is reached):
+  +6–10% expansions in an A/B on the same code. With expanders saturated, full
+  self-selection by the expanders cannot add throughput here.
+- **Item 3, solver passes.** Child values and strategies on a reused stack,
+  strategies written in place, no per-pass table over all infosets, root
+  weights once per iteration. Same arithmetic (bitwise tests pass), but no
+  measurable gain: a pass costs 50–65 ns per node visited and is bound by
+  memory access. Iterations fall to 100–300 per move when a 1.5M tree is
+  carried, because each pass then visits 600k+ nodes.
+- **Item 4, carryover setup.** Root groups were built with Python Fractions
+  (up to 1 s on 16k groups). `carry_root_specs` now computes the same floats in
+  exact integer arithmetic; `carry_root_specs_reference` keeps the Fraction
+  construction for a unit test and for `OBSCURO_CARRY_CHECK=1`, which compared
+  both on every carried move of a replay with no difference. `next_turn`
+  remaps infoset ids once per old id and generates each parent's children
+  once (3x faster), and `retain` builds opponent infoset members only for the
+  groups it returns. Moves with several seconds of setup on this Mac slowed
+  every step about 5x at once, which suggests the process ran on efficiency
+  cores; the x86 arena has none.
+- **Item 1, 2-core fit.** `OBSCURO_EXPANDERS` (default 2) sets the number of
+  expander threads. Moving Stockfish into our process is not possible without
+  rewriting it: Stockfish 14 keeps its search state in globals, so one process
+  can hold one engine, and each expander needs its own with its own
+  transposition table to keep the current values. The 1 vs 2 expander
+  comparison needs a 2-CPU container and is still open.

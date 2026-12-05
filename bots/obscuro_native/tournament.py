@@ -1,0 +1,308 @@
+"""Tournament driver for the Obscuro reproduction on the course wire protocol.
+
+Same search as ``bots/obscuro_native/arena.py`` (incremental native tree, exact
+course-state belief, SF14 depth-one leaves), with the safeguards a rated arena
+game needs and the research runner deliberately leaves out:
+
+* Every failure falls back to a legal move instead of exiting. A crash, an
+  illegal move or stray stdout loses the game (and fails server validation).
+* The protocol is written to a private duplicate of fd 1; fd 1 itself points at
+  stderr, so stray prints from Python, Rust or child processes cannot forfeit.
+* Memory caps (belief states, tree nodes) are sized to the 4 GiB sandbox,
+  rayon is capped, and the per-move budget learns its own overrun.
+* Below a clock floor the bot plays the fallback move at once and queues the
+  belief updates, replaying them when the clock has recovered.
+
+Telemetry goes to /tmp (RAM-backed, counted in the memory limit) as one JSON
+line per event; it is small (about 2 KB per move).
+"""
+import os
+import sys
+
+# Before anything else: keep fd 1 for the protocol only.
+_PROTOCOL = os.fdopen(os.dup(1), 'w', buffering=1)
+os.dup2(2, 1)
+sys.stdout = sys.stderr
+
+# Must be set before fow_rust spins up its global rayon pool.
+os.environ.setdefault('RAYON_NUM_THREADS', '2')
+os.environ.setdefault('OBSCURO_BELIEF_SAMPLE', '1')
+# Bound the native SF14 evaluators' per-position caches (unbounded by default,
+# they grow by tens of MB per move over a long game).
+os.environ.setdefault('OBSCURO_SF_CACHE_ENTRIES', '20000')
+
+import argparse
+from dataclasses import asdict
+import gc
+import json
+from pathlib import Path
+import random
+import resource
+import time
+import traceback
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+_MISTY = ROOT / 'vendor/misty/src'
+if _MISTY.is_dir():
+    sys.path.insert(0, str(_MISTY))
+
+import chess
+
+from starters.shared.moves import OBSERVATION_CHARACTERS, ObservationTracker, candidates
+
+NATIVE_BELIEF_BYTES_PER_STATE = 1150
+PIECE_VALUE = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 100}
+
+
+def send(line):
+    _PROTOCOL.write(line + '\n')
+    _PROTOCOL.flush()
+
+
+def warn(message):
+    print('[obscuro] ' + message, file=sys.stderr, flush=True)
+
+
+class SkipSearch(Exception):
+    """Play the fallback move this turn without counting a search failure."""
+
+
+def current_rss_bytes():
+    """Resident memory of this process now (Linux /proc; elsewhere ps)."""
+    try:
+        with open('/proc/self/statm') as f:
+            return int(f.read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
+    except OSError:
+        import subprocess
+        out = subprocess.run(['ps', '-o', 'rss=', '-p', str(os.getpid())], capture_output=True, text=True)
+        return int(out.stdout.strip() or 0) * 1024
+
+
+def trim_evaluator_caches(evaluator, limit):
+    for ev in [evaluator] + [entry[0] for entry in getattr(evaluator, '_peers', ())]:
+        cache = getattr(ev, '_children', None)
+        if cache is not None and len(cache) > limit:
+            cache.clear()
+
+
+def fallback_move(tracker, side, rng):
+    """Observation-only move: take a visible king, else the best visible capture
+    among moves that leave our king visibly safe, else a random such move."""
+    board, moves = candidates(tracker.current, side, tracker.rights, tracker.previous)
+    if not moves:
+        return None
+    def score(move):
+        victim = board.piece_at(move.to_square)
+        mover = board.piece_at(move.from_square)
+        gain = 10 * PIECE_VALUE[victim.piece_type] - PIECE_VALUE[mover.piece_type] if victim else 0
+        return gain + (8 if move.promotion == chess.QUEEN else 0) + rng.random()
+    return max(moves, key=score)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--stockfish', type=Path, default=ROOT / 'bin/stockfish')
+    p.add_argument('--network', type=Path, default=None,
+                   help='SF14 network; default: next to the binary')
+    p.add_argument('--seed', type=int, default=None, help='default: OS entropy')
+    p.add_argument('--search-seconds', type=float, default=5.0)
+    p.add_argument('--workers', type=int, choices=(1, 3), default=3)
+    p.add_argument('--min-roots', type=int, default=256)
+    p.add_argument('--belief-memory-gb', type=float, default=0.5,
+                   help='belief state cap at 1,150 B/state; a step peaks near 2.5 KB/state')
+    p.add_argument('--max-nodes', type=int, default=400000)
+    p.add_argument('--emergency-seconds', type=float, default=8.0,
+                   help='below this clock, play the fallback move without searching')
+    p.add_argument('--margin-seconds', type=float, default=0.35)
+    p.add_argument('--max-failures', type=int, default=3)
+    p.add_argument('--rss-soft-gb', type=float, default=2.6,
+                   help='above this, drop the carried tree and caches before searching')
+    p.add_argument('--rss-hard-gb', type=float, default=3.2,
+                   help='above this (after trimming), play the fallback move instead of searching')
+    p.add_argument('--telemetry', type=Path, default=None,
+                   help='default: /tmp/obscuro-PID.jsonl; "-" disables')
+    args = p.parse_args(argv)
+    seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), 'little')
+    rng = random.Random(seed ^ 0x5eed)
+
+    if sys.stdin.readline().strip() != 'fow':
+        raise SystemExit('Expected fow wire header')
+    color, base, increment = sys.stdin.readline().split()
+    side = color == 'w'
+    increment = float(increment)
+    tracker = ObservationTracker(side)
+
+    telemetry_path = (None if str(args.telemetry) == '-' else
+                      args.telemetry or Path('/tmp') / ('obscuro-%d.jsonl' % os.getpid()))
+    log = None
+    if telemetry_path is not None:
+        try:
+            telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+            log = telemetry_path.open('w', buffering=1)
+        except OSError as error:
+            warn('telemetry disabled: %s' % error)
+
+    def record(**row):
+        if log is not None:
+            try:
+                print(json.dumps(row, default=str), file=log)
+            except Exception:
+                pass
+
+    # Search stack. Any failure here leaves a fallback-only (still legal) bot.
+    belief = session = evaluator = None
+    search_ok = True
+    try:
+        from analysis.obscuro_state_belief import NativeStateBelief
+        from analysis.obscuro_chess_eval import ChessEvaluator
+        from analysis.obscuro_incremental_live import IncrementalChessSession
+        max_states = int(args.belief_memory_gb * 2**30 / NATIVE_BELIEF_BYTES_PER_STATE)
+        belief = NativeStateBelief.initial(side, max_states=max_states)
+        evaluator = ChessEvaluator(args.stockfish, network=args.network)
+        session = IncrementalChessSession(evaluator=evaluator, max_nodes=args.max_nodes, seed=seed,
+                                          min_roots=args.min_roots, workers=args.workers)
+        record(kind='identity', profile='obscuro-tournament', seed=seed, workers=args.workers,
+               max_states=max_states, max_nodes=args.max_nodes, search_seconds=args.search_seconds,
+               evaluator=evaluator.identity(), python=sys.version.split()[0],
+               rayon=os.environ.get('RAYON_NUM_THREADS'))
+    except Exception as error:
+        search_ok = False
+        warn('search disabled at start: %r' % (error,))
+        record(kind='disabled', phase='init', error=repr(error), trace=traceback.format_exc())
+
+    send('ready')
+
+    queued = []          # (view, own_action) belief steps not yet applied
+    initial = True
+    ply = 0              # plies applied to the observation stream so far
+    last_move = None
+    failures = 0
+    overrun = 0.25       # learned choose() wall time beyond its budget
+    try:
+        for raw in sys.stdin:
+            line = raw.strip()
+            if len(line) == 64 and set(line) <= OBSERVATION_CHARACTERS:
+                tracker.observe(line)
+                if initial:
+                    initial = False
+                    if search_ok and line != belief.current_observation:
+                        search_ok = False
+                        warn('first observation differs from the initial belief; search disabled')
+                else:
+                    own = (ply % 2 == 0) == side
+                    queued.append((line, last_move if own else None))
+                    ply += 1
+                continue
+            try:
+                remaining = float(line)
+            except ValueError:
+                warn('ignored line %r' % line[:80])
+                continue
+            started = time.monotonic()
+            if tracker.current is None:
+                warn('clock prompt before any observation')
+                continue
+            legal = candidates(tracker.current, side, tracker.rights, tracker.previous,
+                               apply_king_safety=False)[1]
+            legal_uci = {m.uci() for m in legal}
+            chosen, how, info = None, 'fallback', {}
+
+            if search_ok and remaining > args.emergency_seconds:
+                try:
+                    trim_evaluator_caches(evaluator, 20000)
+                    rss = current_rss_bytes()
+                    if rss > args.rss_soft_gb * 2**30:
+                        session.reset_blueprint()
+                        session.close_native()
+                        gc.collect()
+                        info.update(memory_trim_from_mb=rss / 2**20)
+                        rss = current_rss_bytes()
+                    info.update(rss_mb=rss / 2**20)
+                    if rss > args.rss_hard_gb * 2**30:
+                        raise SkipSearch('resident memory %.0f MiB over the hard limit' % (rss / 2**20))
+                    belief_started = time.monotonic()
+                    while queued:
+                        view, own_action = queued[0]
+                        belief = belief.advance(view, own_action=own_action)
+                        queued.pop(0)
+                    belief_seconds = time.monotonic() - belief_started
+                    available = remaining - (time.monotonic() - started) - args.margin_seconds
+                    share = available / 20 + 0.8 * increment
+                    # The belief step is charged to this move's time as well.
+                    budget = max(0.3, min(args.search_seconds, share) - belief_seconds - overrun)
+                    info.update(belief_seconds=belief_seconds, states=belief.size, budget=budget)
+                    if available > args.emergency_seconds / 2 and budget > 0.05:
+                        search_started = time.monotonic()
+                        result = session.choose(belief, sorted(legal_uci), iterations=10000000,
+                                                budget_seconds=budget)
+                        wall = time.monotonic() - search_started
+                        # Track overrun quickly upwards, slowly downwards.
+                        excess = max(0.0, wall - budget)
+                        overrun = max(excess, 0.8 * overrun + 0.2 * excess)
+                        info.update(choose_seconds=wall, overrun=overrun,
+                                    search_status=getattr(session, 'last_search_status', {}),
+                                    result=asdict(result))
+                        if result.move in legal_uci:
+                            chosen, how = chess.Move.from_uci(result.move), 'search'
+                            failures = 0
+                        else:
+                            raise ValueError('search proposed a non-executable move %r' % result.move)
+                    else:
+                        how = 'fallback-clock'
+                except SkipSearch as error:
+                    # Keep the queued belief steps; search resumes once memory allows.
+                    how = 'fallback-memory'
+                    warn(str(error))
+                    info.update(error=str(error))
+                except Exception as error:
+                    failures += 1
+                    warn('search failed (%d): %r' % (failures, error))
+                    info.update(error=repr(error), trace=traceback.format_exc())
+                    if queued:
+                        # The belief could not take a step: it is lost for this game.
+                        search_ok = False
+                    else:
+                        try:
+                            session.reset_blueprint()
+                            session.close_native()
+                        except Exception as reset_error:
+                            info.update(reset_error=repr(reset_error))
+                    if failures >= args.max_failures:
+                        search_ok = False
+                    if not search_ok:
+                        warn('search disabled for the rest of the game')
+            elif search_ok:
+                how = 'fallback-emergency'
+                if session is not None:
+                    # The tree no longer matches the skipped turns.
+                    try:
+                        session.reset_blueprint()
+                    except Exception:
+                        pass
+
+            if chosen is None:
+                chosen = fallback_move(tracker, side, rng)
+                if chosen is None:
+                    warn('no legal move available')
+                    chosen = next(iter(legal), None)
+                if chosen is None:
+                    break
+            tracker.record_move(chosen)
+            last_move = chosen.uci()
+            record(kind='commit', ply=ply, clock=remaining, move=last_move, how=how,
+                   wall=time.monotonic() - started, queued=len(queued), search_ok=search_ok,
+                   peak_rss_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == 'darwin' else 2**10),
+                   **info)
+            send('move ' + last_move)
+    finally:
+        for close in (getattr(session, 'close_native', None), getattr(evaluator, 'close', None)):
+            try:
+                if close is not None:
+                    close()
+            except Exception:
+                pass
+
+
+if __name__ == '__main__':
+    main()

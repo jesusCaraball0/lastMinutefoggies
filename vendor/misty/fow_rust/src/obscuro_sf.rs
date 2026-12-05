@@ -482,6 +482,9 @@ pub(crate) struct SfEval {
     material_fallback: bool,
     children_cache: HashMap<(String, bool), HashMap<String, f64>>,
     eval_cache: HashMap<(String, bool), f64>,
+    /// Entries per cache before it is cleared; 0 = unbounded (the default).
+    /// Set with OBSCURO_SF_CACHE_ENTRIES to bound a long game's memory.
+    cache_cap: usize,
     pub(crate) batch_count: u64,
     pub(crate) fallback_count: u64,
     pub(crate) castling_child_queries: u64,
@@ -496,6 +499,8 @@ impl SfEval {
             material_fallback,
             children_cache: HashMap::new(),
             eval_cache: HashMap::new(),
+            cache_cap: std::env::var("OBSCURO_SF_CACHE_ENTRIES").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(0),
             batch_count: 0,
             fallback_count: 0,
             castling_child_queries: 0,
@@ -522,6 +527,9 @@ impl SfEval {
             .into_iter()
             .map(|(m, (k, v))| (m, lean_value(&k, v, board.turn, perspective)))
             .collect();
+        if self.cache_cap > 0 && self.children_cache.len() >= self.cache_cap {
+            self.children_cache.clear();
+        }
         self.children_cache.insert(key, out.clone());
         Ok(out)
     }
@@ -536,6 +544,9 @@ impl SfEval {
             None => 0.0,
             Some((k, val)) => lean_value(&k, val, board.turn, perspective),
         };
+        if self.cache_cap > 0 && self.eval_cache.len() >= self.cache_cap {
+            self.eval_cache.clear();
+        }
         self.eval_cache.insert(key, v);
         Ok(v)
     }

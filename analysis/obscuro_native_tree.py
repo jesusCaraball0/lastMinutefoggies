@@ -160,6 +160,11 @@ def apply_log(native, tree, hist, perspective):
         native.revision += 1
     from analysis.obscuro_growing import _NewSet
     native.new = _NewSet((hist[i] for i in tree.new_list()), native._parents)
+    sync_roots(native, tree)
+
+
+def sync_roots(native, tree):
+    """Copy solver iteration count and root optimizer state back to Python."""
     native.iteration = tree.iteration
     native.last_values = tree.last_values
     if not native.plain:

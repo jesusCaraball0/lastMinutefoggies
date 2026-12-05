@@ -173,7 +173,7 @@ class IncrementalChessSession:
 
     def _native_tree_search(self, native, perspective, rng, started, budget, iterations, root, timed):
         """Whole concurrent search in Rust (fow_rust.ObscuroTree), then replay."""
-        from analysis.obscuro_native_tree import build_tree, apply_log
+        from analysis.obscuro_native_tree import build_tree, apply_log, sync_roots
         from analysis.obscuro_workers import GrowingWorkerError
         tree, hist = build_tree(native, perspective, random.Random(native.seed+7919))
         labels = None if root is None else root[1]
@@ -183,7 +183,11 @@ class IncrementalChessSession:
                              None if root is None else (root[0], len(labels)),
                              int(os.environ.get('OBSCURO_NATIVE_OUTSTANDING', '0')))
         replay = time.monotonic()
-        apply_log(native, tree, hist, perspective)
+        if os.environ.get('OBSCURO_NATIVE_AUDIT') == '1':
+            apply_log(native, tree, hist, perspective)
+        else:
+            sync_roots(native, tree)
+        self._tree = tree
         cache = {}
         for elapsed, support in tree.take_timed():
             key = tuple(support)
@@ -195,6 +199,68 @@ class IncrementalChessSession:
         if status['errors']:
             raise GrowingWorkerError('; '.join(status['errors']))
         return status, bool(status['node_limit'])
+
+    def _fast_finish(self, native, belief, shared, root_key, legal_actions, timed, seed, budget_seconds,
+                     worker_status, resource_limited, phases, phase_started, started, total_started,
+                     loop_seconds, setup_seconds, sampled, possible):
+        """Native-tree decision without rebuilding the Python audit tree.
+
+        The move is the same C.8 purification commit_recorded applies (exact
+        root policy from the final iterate, recorded supports, pmax), and the
+        previous-search value is the same entry-conditional expectation
+        evaluate_partial gives, from native frontier values. OBSCURO_NATIVE_AUDIT=1
+        replays the tree into Python and runs the full audited path instead.
+        The searched tree is not carried to the next turn yet: the next search
+        starts from freshly sampled roots, as after a blueprint reset."""
+        from analysis.obscuro_commit import purify
+        from analysis.obscuro_native_adapter import _simplex
+        tree = self._tree
+        labels = native.actions[root_key]
+        probs = tree.strategy_with(native.engine, native.infosets[root_key], len(labels))
+        current = _simplex(labels, probs)
+        values = tree.frontier_values_with(native.engine)
+        if shared is None:
+            move = min(current, key=lambda a: (-current[a], a))
+            if move not in legal_actions:
+                raise ValueError('Initial native proposal is not executable')
+            mode = 'initial-game'
+            weights = [float(w) for w in native._plain_weights]
+            trace = dict(mode=mode, proposal=move, committed=move,
+                         policy={a: str(p) for a, p in current.items()})
+        else:
+            enters, maximum = native.root_policies()
+            pmax = max(enters.values())
+            mode = 'maxmargin' if pmax == 0 else 'resolve' if pmax == 1 else 'blend'
+            budget = Fraction(str(budget_seconds))
+            post, stable, top, retained, play, legal, move = purify(
+                current, set(labels), timed, budget, pmax == 0, legal_actions, seed)
+            q = [float(w) for w in native.root_weights()]
+            weights = [p*w for chance, w in zip(native._fchance, q) for _, p in chance]
+            trace = dict(mode=mode, proposal=move, committed=move, pmax=str(pmax), top=top,
+                         stable=sorted(stable), play={a: str(p) for a, p in play.items()},
+                         policy={a: str(p) for a, p in current.items()}, iterations=len(timed))
+        entered = sum(weights)
+        if entered <= 0:
+            raise ValueError('Previous-search expectation needs positive continuation entry mass')
+        value = Fraction(sum(w*v for w, v in zip(weights, values))/entered)
+        self.saved, self.records, self.previous_value = None, {}, value
+        self.turn += 1
+        max_depth, mean_depth, acting = tree.tree_stats()
+        phases['commit'] = time.monotonic()-phase_started
+        self.last_search_status = dict(sampled_roots=sampled, possible_states=possible,
+            phase_seconds=phases, setup_seconds=setup_seconds,
+            loop_seconds_including_setup=loop_seconds,
+            post_search_seconds=(time.monotonic_ns()-started)/10**9-loop_seconds,
+            retained_nodes=0, retained_acting_infosets=0, retention_reset=self.retention_reset,
+            initial_frontier_roots=len(native.frontier), initial_current_roots=None,
+            acting_infosets=acting, max_frontier_depth=max_depth, mean_leaf_frontier_depth=mean_depth,
+            search_resource_limited=resource_limited, workers=self.workers, worker_status=worker_status,
+            previous_value_definition='raw previous continuation expectation conditional on entry (native)',
+            previous_expected_value=str(value), native_fast_commit=True)
+        trace.update(self.last_search_status)
+        return LiveResult(move, mode, tree.iteration, getattr(belief, 'size', None) or len(belief.histories),
+            tree.node_count, tree.node_count, belief.exactness, trace,
+            time.monotonic()-total_started, Fraction(time.monotonic_ns()-started, 10**9))
 
     def choose(self, belief, legal_actions, *, iterations=100, budget_seconds=None):
         if type(iterations) is not int or iterations < 1:
@@ -307,6 +373,10 @@ class IncrementalChessSession:
         loop_seconds = (time.monotonic_ns()-started)/10**9
         phases['search'] = time.monotonic()-phase_started
         phase_started = time.monotonic()
+        if use_tree and os.environ.get('OBSCURO_NATIVE_AUDIT') != '1':
+            return self._fast_finish(native, belief, shared, root_key, legal_actions, timed, seed,
+                                     budget_seconds, worker_status, resource_limited, phases, phase_started,
+                                     started, total_started, loop_seconds, setup_seconds, sampled, possible)
         final = native.snapshot()
         if shared is not None:
             enters, maximum = native.root_policies()

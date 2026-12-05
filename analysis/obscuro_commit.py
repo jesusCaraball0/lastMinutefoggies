@@ -169,6 +169,37 @@ class RecordedStep:
         object.__setattr__(self, 'support', frozenset(self.support))
 
 
+def purify(current, actions, recorded, budget, mixing, legal_actions, seed):
+    """C.8 purification core shared by commit_recorded and the native fast
+    commit: top action, plus up to two stable mixed actions when Maxmargin
+    mixes (pmax == 0); excluded mass moves to the top action; seeded sample."""
+    ordered = sorted(actions, key=lambda a: (-current[a], a))
+    top = ordered[0]
+    post = [i for i, t in enumerate(recorded) if t.elapsed_seconds > budget/2]
+    stable = {a for a in actions if post and all(a in recorded[i].support for i in post)}
+    retained = [top]
+    if mixing:
+        retained += [a for a in ordered if a != top and a in stable and current[a] > 0][:2]
+    play = {a: current[a] if a in retained else Fraction(0) for a in sorted(actions)}
+    play[top] += sum(current[a] for a in actions if a not in retained)
+    legal = tuple(legal_actions)
+    if (not legal or len(set(legal)) != len(legal)
+            or any(p > 0 and a not in legal for a, p in play.items())):
+        raise ValueError("Purified positive support must be legal; no post-hoc move veto is allowed")
+    denominator = 1
+    for p in play.values():
+        denominator = denominator * p.denominator // gcd(denominator, p.denominator)
+    ticket = random.Random(seed).randrange(denominator)
+    proposal = None
+    for a, p in play.items():
+        ticket -= p.numerator * (denominator // p.denominator)
+        if ticket < 0:
+            proposal = a
+            break
+    assert proposal is not None and proposal in legal
+    return post, stable, top, retained, play, legal, proposal
+
+
 def commit_recorded(search, continuation, root_infoset, recorded, *, budget_seconds,
                     legal_actions, seed, current_histories=None, allow_final_overrun=False,
                     max_final_overrun_passes=1):
@@ -222,31 +253,8 @@ def commit_recorded(search, continuation, root_infoset, recorded, *, budget_seco
         raise ValueError("Root policy needs exact action coverage and probability mass")
     if {a for a, p in current.items() if p > 0} != recorded[-1].support or any(not r.support <= actions for r in recorded):
         raise ValueError("Recorded final support must match the validated final iterate")
-    ordered = sorted(actions, key=lambda a: (-current[a], a))
-    top = ordered[0]
-    post = [i for i, t in enumerate(recorded) if t.elapsed_seconds > budget/2]
-    stable = {a for a in actions if post and all(a in recorded[i].support for i in post)}
-    mixing = last.transition.pmax == 0
-    retained = [top]
-    if mixing:
-        retained += [a for a in ordered if a != top and a in stable and current[a] > 0][:2]
-    play = {a: current[a] if a in retained else Fraction(0) for a in sorted(actions)}
-    play[top] += sum(current[a] for a in actions if a not in retained)
-    legal = tuple(legal_actions)
-    if (not legal or len(set(legal)) != len(legal)
-            or any(p > 0 and a not in legal for a, p in play.items())):
-        raise ValueError("Purified positive support must be legal; no post-hoc move veto is allowed")
-    denominator = 1
-    for p in play.values():
-        denominator = denominator * p.denominator // gcd(denominator, p.denominator)
-    ticket = random.Random(seed).randrange(denominator)
-    proposal = None
-    for a, p in play.items():
-        ticket -= p.numerator * (denominator // p.denominator)
-        if ticket < 0:
-            proposal = a
-            break
-    assert proposal is not None and proposal in legal
+    post, stable, top, retained, play, legal, proposal = purify(
+        current, actions, recorded, budget, last.transition.pmax == 0, legal_actions, seed)
     return CommitTrace(search.game_id, len(recorded), last.policy.fingerprint(), root_infoset,
                        last.transition.mode, last.transition.pmax, budget, budget/2, recorded[-1].elapsed_seconds,
                        max(Fraction(0), recorded[-1].elapsed_seconds-budget),

@@ -428,3 +428,38 @@ class ThreadedSearchInvariants(unittest.TestCase):
             for e in evals:
                 e.close()
             evaluator.close()
+
+
+@unittest.skipUnless(HAVE, 'needs rebuilt fow_rust and FOW_STOCKFISH')
+class NativeFastDecision(unittest.TestCase):
+    """End-to-end decisions through the native tree with the native commit,
+    and with the full audited replay (OBSCURO_NATIVE_AUDIT=1)."""
+
+    def run_decisions(self, audit):
+        from unittest import mock
+        env = {'OBSCURO_NATIVE_TREE': '1', 'OBSCURO_NATIVE_AUDIT': '1' if audit else '0'}
+        with mock.patch.dict(os.environ, env):
+            from referee import FowBoard, fow_moves
+            from analysis.obscuro_chess_eval import ChessEvaluator
+            from analysis.obscuro_incremental_live import IncrementalChessSession
+            from analysis.obscuro_state_belief import ExactStateBelief
+            evaluator = ChessEvaluator(SF, fallback='material')
+            session = IncrementalChessSession(evaluator=evaluator, max_nodes=100000, seed=1, workers=3)
+            try:
+                legal = [m.uci() for m in fow_moves(FowBoard())]
+                result = session.choose(ExactStateBelief.initial(True), legal,
+                                        iterations=10**6, budget_seconds=1.0)
+                self.assertIn(result.move, legal)
+                status = session.last_search_status
+                self.assertEqual(bool(status.get('native_fast_commit')), not audit)
+                self.assertGreater(status['worker_status']['publications'], 10)
+                self.assertTrue(-1 <= session.previous_value <= 1)
+            finally:
+                session.close_native()
+                evaluator.close()
+
+    def test_fast(self):
+        self.run_decisions(False)
+
+    def test_audit(self):
+        self.run_decisions(True)

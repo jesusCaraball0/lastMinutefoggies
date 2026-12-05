@@ -810,6 +810,38 @@ impl TreeState {
         Ok(Published::Done)
     }
 
+    /// Expected utility (our perspective) of every frontier root under the
+    /// current profile; leaves contribute their stored evaluator value.
+    fn frontier_values(&self, eng: &EqEngine) -> Vec<f64> {
+        let mut value = vec![f64::NAN; self.nodes.len()];
+        let mut out = Vec::with_capacity(self.frontier.len());
+        for &root in &self.frontier {
+            let mut stack = vec![(root, false)];
+            while let Some((h, done)) = stack.pop() {
+                let n = &self.nodes[h as usize];
+                if n.role == LEAF || n.role == TERMINAL {
+                    value[h as usize] = eng.nodes[n.native as usize].leaf_value;
+                    continue;
+                }
+                if !done {
+                    stack.push((h, true));
+                    for &c in &n.children {
+                        stack.push((c, false));
+                    }
+                    continue;
+                }
+                let weights = if n.role == CHANCE { n.probs.clone() } else { eng.strategy_n(n.iset, n.children.len()) };
+                let mut v = 0.0;
+                for (w, &c) in weights.iter().zip(&n.children) {
+                    v += w * value[c as usize];
+                }
+                value[h as usize] = v;
+            }
+            out.push(value[root as usize]);
+        }
+        out
+    }
+
     fn record_timed(&mut self, eng: &EqEngine, root: Option<(u32, usize)>, elapsed: f64) {
         if let Some((iset, n)) = root {
             let s = eng.strategy_n(iset, n);
@@ -1262,6 +1294,38 @@ impl ObscuroTree {
                  c.value, if c.terminal { -1 } else { c.actor as i8 }, i0, i1)
             }).collect())
         }).collect()
+    }
+
+    fn frontier_values(&self) -> PyResult<Vec<f64>> {
+        let eng = self.engine.as_ref().ok_or_else(|| PyValueError::new_err("attach an engine first"))?;
+        Ok(self.st.frontier_values(eng))
+    }
+
+    /// Frontier values with the engine passed explicitly (after a search).
+    fn frontier_values_with(&self, engine: &Bound<'_, EqEngine>) -> Vec<f64> {
+        self.st.frontier_values(&engine.borrow())
+    }
+
+    /// Current policy at one engine infoset with n actions.
+    fn strategy_with(&self, engine: &Bound<'_, EqEngine>, infoset: u32, n: usize) -> Vec<f64> {
+        engine.borrow().strategy_n(infoset, n)
+    }
+
+    /// (max depth, mean depth) of leaves/terminals below the frontier roots,
+    /// and the number of acting infosets.
+    fn tree_stats(&self) -> (usize, f64, usize) {
+        let (mut max, mut sum, mut count) = (0usize, 0usize, 0usize);
+        let mut stack: Vec<(u32, usize)> = self.st.frontier.iter().map(|&h| (h, 0)).collect();
+        while let Some((h, d)) = stack.pop() {
+            let n = &self.st.nodes[h as usize];
+            if n.children.is_empty() {
+                max = max.max(d);
+                sum += d;
+                count += 1;
+            }
+            stack.extend(n.children.iter().map(|&c| (c, d + 1)));
+        }
+        (max, if count > 0 { sum as f64 / count as f64 } else { 0.0 }, self.st.labels.len())
     }
 
     fn take_infosets(&mut self) -> Vec<(u8, String, u32)> {

@@ -153,6 +153,7 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Merged with Akshat's native belief (`--belief native`) | 18,421 | 17,947 | 1,246 | 881 | 483.4 | 6.8 |
 | Fix 13: solver thread owns the tree (no shared lock for expanders) | 29,344 | 27,787 | 711 | 333 | 752.6 | 7.8 |
 | Fix 14: cached root-group keys, float publication, no redundant exact policy copy | 31,849 | 30,660 | 761 | 372 | 818.2 | 8.0 |
+| Rust tree (opt-in `OBSCURO_NATIVE_TREE=1`): native tree, solver + 2 expander threads, native C.8 commit; no carryover yet | 361,474 | 355,823 | 975 | 980 | 9,979 | 11.8 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -400,3 +401,59 @@ children/eval caches. python-chess `Board.is_valid()` is ported
 children from 400 random FoW positions (plus root values), and identical
 validity on 1,058,417 positions, 273,299 of them invalid. Both checks are now
 in the test suite at a smaller size.
+
+**Phases 2-3: `fow_rust.ObscuroTree` (opt-in).** `vendor/misty/fow_rust/src/obscuro_tree.rs`
+holds the growing tree and runs the whole search: the calling thread is the
+solver (GIL released) and two threads expand leaves, each with its own SF14
+process (`SfEval`). It mirrors `NativeGrowingSearch` (non-strict) and the
+solver-owned worker loop: expansion with referee rules and sha256 infoset IDs,
+publication with the same interning order and smart regret seed, New marking
+per player, the Figure 10 step (checked pass every 64th iteration), root
+Resolve/Maxmargin PRM+, and C.4 selection drawing from CPython's Mersenne
+Twister. Promotion skips the engine's whole-tree consistency scan (O(nodes)
+per promotion); the tree checks action-set consistency per infoset itself.
+The number of outstanding selections adapts to pass time / expansion time
+(4 to 64). `analysis/obscuro_native_tree.py` exports a freshly built search
+and can replay every publication into the Python structures
+(`OBSCURO_NATIVE_AUDIT=1` runs the full audited commit on the replayed tree).
+
+Without the audit, the decision is made natively: the exact root policy of the
+final iterate, the recorded per-iteration supports and pmax go through the
+same C.8 purification as `commit_recorded` (factored out as
+`obscuro_commit.purify`), and the previous-search value is the same
+entry-conditional expectation as `evaluate_partial`, from native frontier
+values. Post-search time fell from 27-37 s (full replay plus exact audit on
+a 10x bigger tree) to about 0.03 s; peak RSS for the 20-ply run is 1.4 GB.
+
+Known deviations (documented, small): when an expanding infoset has no
+conditional values from a pass yet, native selection skips that pick (the
+Python search recomputes the values in floats); this happened 14-22 times
+per 2 s search in tests. The searched tree is not yet carried to the next
+turn in the native path, so every decision starts from freshly sampled roots
+(as after a blueprint reset; the benchmark already resets whenever the engine
+move differs from the recorded game). Native carryover is next.
+
+Correctness checks (`analysis/test_obscuro_native_tree.py`):
+- referee oracle: >1,000 expansions from random FoW playouts, both colors,
+  including repetition and king-capture endings; children, FEN, repetition
+  key, outcome, terminal value and infoset IDs (recomputed as
+  sha256(json.dumps(events))) match `referee.py`/`_advance_history`; leaf
+  values match the Python SF14 evaluator exactly;
+- independent solver check: grow a 10,500-node first-move tree natively,
+  freeze it, and measure the best-response gap with a plain Python BR: 0.019
+  after 10 iterations, 0.003 after 1,200;
+- threaded search: a 2 s concurrent search (node cap 200k reached, 6,252
+  publications), then referee records on 300 sampled new histories,
+  normalized policies, consistent topology, and the audit snapshot accepts
+  the replayed tree;
+- lockstep cross-check against the Python search (60 iterations, 9 root
+  groups): solver values within 1e-9, identical New sets, all 120 selections,
+  nodes, records, infoset indices and final policies. The Python search is a
+  cross-check, not ground truth.
+
+Rust tree benchmark (20 plies, `OBSCURO_NATIVE_TREE=1`): 361,474 nodes per
+decision (256-root decisions 355,823), 975 solver iterations, about 10,800
+expansions, max depth 12.4, 4,273 acting infosets, 5.28 s per choose. Paper:
+1,070,552 nodes, 14,404 infosets, depth 10.7, on a 6-core desktop; this host
+has 4 vCPUs shared by the solver, two expander threads and two SF14
+processes.

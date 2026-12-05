@@ -1479,6 +1479,11 @@ fn expander_loop(rx: Arc<Mutex<Receiver<Task>>>, tx: Sender<TaskResult>, stop: A
     eval
 }
 
+/// Upper bound on queued expansions per solver pass (OBSCURO_MAX_INFLIGHT, default 64).
+fn max_inflight() -> usize {
+    std::env::var("OBSCURO_MAX_INFLIGHT").ok().and_then(|v| v.parse().ok()).filter(|&v: &usize| v >= 4).unwrap_or(64)
+}
+
 struct SearchParams {
     elapsed0: f64,
     expand_until: f64,
@@ -1566,7 +1571,7 @@ impl Loop<'_> {
         let target = if self.p.target > 0 {
             self.p.target
         } else if self.ema_expand > 0.0 {
-            (2 + (2.0 * self.last_step / self.ema_expand).ceil() as usize).clamp(4, 64)
+            (2 + (2.0 * self.last_step / self.ema_expand).ceil() as usize).clamp(4, max_inflight())
         } else {
             4
         };

@@ -565,3 +565,77 @@ measured on 134 positions replayed from batch 5 (Obscuro's side, game moves
 forced, chosen move scored by SF14 depth 12 on the true board): mean loss 107
 against 121 cp, paired difference -14 +/- 16 cp, same blunder count (21).
 Within noise; the default stays at 90% (`OBSCURO_EXPAND_FRACTION`).
+
+
+## Profile on arena positions and the remaining gap — December 5, 2026
+
+After the first arena submission lost four games to 1,760–1,860-rated teams,
+the search was profiled on those games' own positions
+(`u681cfcy` as White, 27 decisions; `ka7kyuzz` as Black, 46 decisions), replaying
+the real observations with the paper configuration: 5 s, 256 roots, 1 solver +
+2 expanders, strict SF14, native belief capped at 466k states, no node cap.
+Host: Apple Silicon Mac, 10 cores, nothing else running. The arena is 2 shared
+cores under gVisor, so these are upper bounds there.
+
+| Metric (mean per decision) | White game | Black game | Paper (App. D) |
+| --- | ---: | ---: | ---: |
+| Nodes | 655k | 544k | 1.07M |
+| Expansions | 16.3k | 19.7k | about 35k (nodes / ~30 children) |
+| Max frontier depth | 12.5 | 12.8 | 10.7 average depth (definition may differ) |
+| Mean leaf depth | 4.4 | 4.2 | — |
+| Acting infosets | 7.8k | 7.5k | 14.4k |
+| Solver passes | 1,054 | 754 | — |
+| Solver-thread time in passes, s | 4.55 | 4.30 | — |
+| Expander busy time, s (2 threads, 9 s available) | 4.71 | 2.84 | — |
+| choose() wall, s | 5.17 | 5.15 | — |
+| Peak RSS, GiB | 4.3 | 4.1 | — |
+
+Stockfish is not the local bottleneck: a depth-1 all-moves MultiPV call costs
+0.16 ms including the pipe, and a bare UCI round trip is 7 µs. Expansions average
+0.14–0.29 ms. The serial resource is the solver thread: it runs every full pass
+(about 7 ms on a 500k-node tree) and also selects and publishes every expansion,
+queuing at most 64 per pass. Expanders sit idle 50–70% of the time.
+
+Experiment (same 16 Black decisions; new knob `OBSCURO_MAX_INFLIGHT`, default 64
+unchanged): cap 64 gave 644k nodes, 15.2k expansions and max depth 12.0; cap 256
+gave **1.01M nodes**, 23.1k expansions and depth 12.6, with duplicate selections
+rising from 106 to 371. Strength is unmeasured: selections within one pass use the
+same, staler statistics.
+
+Memory is the arena's binding constraint: about 2 KB per node, and carryover
+holds the old and new trees at once (1.36 GiB after the first 625k-node decision,
+2.5 GiB after the second). The tournament driver therefore caps the tree at 400k
+nodes, below what the Mac already reaches in 5 s.
+
+### Ranked work list to reach the paper's search
+
+1. **Measure the arena.** Print one stderr line per move (nodes, expansions,
+   passes, depth, belief seconds, RSS) so the private log shows real throughput
+   on 2 shared cores and gVisor. Every later choice depends on that number.
+2. **Decouple expansion from the solver thread.** Quick: raise the inflight cap
+   (above) after a strength check against cap 64. Paper design: expanders select
+   and publish themselves, locking only to avoid duplicate expansions, while the
+   solver works on the expanded part.
+3. **Shrink nodes to fit 1M+ in 4 GiB.** Replace per-node FEN strings with packed
+   boards, hex infoset strings with integer ids, and per-node `Vec`s with arenas.
+   Drop payloads once a node is expanded, and release the old tree during
+   carryover instead of holding both. Target ≤ 600 B per node; then raise the
+   tournament node cap.
+4. **Cheaper solver passes.** Pass cost grows linearly with the tree and takes
+   85–90% of the solver thread. Options: skip subtrees whose strategy cannot
+   change, compact children/probability arrays (cache locality), fewer passes per
+   expansion batch once the tree is large.
+5. **Fit 2 cores.** One solver, two expanders and their Stockfish processes means
+   five runnable entities on two cores. Benchmark one versus two expanders on the
+   arena; if pipes are costly under gVisor (item 1), link Stockfish 14's
+   evaluation in-process.
+6. **Belief step cost.** At 900k states a step took 4–8 s under load. It is now
+   capped at 466k states and charged to the move. Parallelize it or bound it by
+   time, as the paper excludes it from the 5 s search.
+7. **Python turn overhead.** Setup takes 0.4–0.55 s on 256-root turns and commit
+   about 0.1 s; move the remaining root sampling and grouping into Rust.
+
+Items 1–3 are the arena path. 4–7 matter once the tree no longer runs out of
+memory. Raw rows are in the session scratchpad and are not retained; rerun with
+the arena replays (`/api/games/<id>`) and the bench script pattern in
+`experiments/obscuro_perf/`.

@@ -152,6 +152,7 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 11b: float evaluation and per-object fingerprints for trusted snapshots | 18,953 | 18,592 | 1,259 | 891 | 500.4 | 6.6 |
 | Merged with Akshat's native belief (`--belief native`) | 18,421 | 17,947 | 1,246 | 881 | 483.4 | 6.8 |
 | Fix 13: solver thread owns the tree (no shared lock for expanders) | 29,344 | 27,787 | 711 | 333 | 752.6 | 7.8 |
+| Fix 14: cached root-group keys, float publication, no redundant exact policy copy | 31,849 | 30,660 | 761 | 372 | 818.2 | 8.0 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -354,3 +355,27 @@ the old shared-lock scheduling. New tests check that publications happen only
 on the solver thread, that evaluated work is published at join, and that node
 caps and evaluator errors are reported.
 
+**Fix 14 (+8% nodes, +7% iterations).** Solver-thread trimming after fix 13:
+selection reuses cached root-group keys and float root chance instead of
+rebuilding 256-entry dicts per call; publication converts each child value to
+float once and picks the seeded best child from those floats (exact: values
+are float evaluator outputs or 0/+-1); the exact `policy_at` copy into
+`self.policies` is skipped when not strict, because snapshots overwrite every
+acting key with `current_policy()`; and the per-iteration root support reads
+one infoset's float policy instead of rebuilding the whole policy dict.
+
+GIL switch-interval probe (solver-owned mode, `OBSCURO_SWITCH_INTERVAL`):
+1 ms gave 33,952 nodes / 787 iterations, 0.5 ms gave 30,392 / 790. Both are
+within run-to-run noise of the 5 ms default (31,849 / 761), so the default is
+unchanged.
+
+**Paper concurrency notes (Section 3.4, Figure 11, Appendix).** One solver
+thread and two expander threads share the tree. Expanders lock only to avoid
+expanding the same node; the solver uses no locks and walks only the expanded
+part. Expanders stop first at the deadline, then the solver. One SF14 depth-1
+MultiPV call per expansion. Hardware: a 6-core i5 desktop; 5 cores per side
+in ablations. Reported: 1,070,552 nodes, 14,404 infosets, depth 10.7 plies
+per 5 s move. That is roughly 35,000 expansions in 5 s on two threads, or
+about 0.3 ms per expansion including the evaluator, against about 8 ms here
+(roughly half of it the UCI round trip). Parity therefore needs a native
+shared tree (no GIL) and an in-process evaluator.

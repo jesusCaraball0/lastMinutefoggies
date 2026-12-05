@@ -202,7 +202,8 @@ class IncrementalChessSession:
             from analysis.obscuro_workers import GrowingWorkers
             pool = GrowingWorkers(native, factory, belief.perspective,
                 deadline=started/10**9+float(budget_seconds), budget_seconds=budget_seconds,
-                max_iterations=max(iterations*100, 1000))
+                max_iterations=max(iterations*100, 1000),
+                solver_owned=os.environ.get('OBSCURO_SHARED_LOCK_WORKERS') != '1')
         joined = False
         root_key = (0, info)
         phases['setup'] = time.monotonic()-phase_started

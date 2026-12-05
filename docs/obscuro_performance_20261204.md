@@ -151,6 +151,7 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 11a: trusted snapshots, memoized evaluation | 18,434 | 17,609 | 1,125 | 853 | 474.8 | 6.8 |
 | Fix 11b: float evaluation and per-object fingerprints for trusted snapshots | 18,953 | 18,592 | 1,259 | 891 | 500.4 | 6.6 |
 | Merged with Akshat's native belief (`--belief native`) | 18,421 | 17,947 | 1,246 | 881 | 483.4 | 6.8 |
+| Fix 13: solver thread owns the tree (no shared lock for expanders) | 29,344 | 27,787 | 711 | 333 | 752.6 | 7.8 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -335,3 +336,21 @@ converted at 1,150 bytes per state, measured as RSS on game3 replays
 (331,948 states: 1,087 B/state; 2,176,586 states: 1,135 B/state). The default
 cap is 3,267,909 states. An explicit `--max-states` or `belief_cap` still
 overrides it.
+
+**Fix 13 (+55% nodes; fewer solver iterations).** Profiling with 3 workers
+showed the two expanders spending about half their time waiting on the shared
+FIFO tree lock, which the solver held for each 1.3 ms pass. Now the solver
+thread is the only thread that touches the tree: after each pass it publishes
+finished expansions and queues new selections (at most 4 outstanding), and
+the expanders only build and evaluate children from immutable records. Nodes
+rose from 18,421 to 29,344 per decision and publications from about 500 to
+800, but solver iterations fell from 1,246 to 711 (256-root decisions: 881 to
+333), because publication (about 1.7 ms each) and selection (about 0.9 ms)
+now run on the solver thread. In the paper the solver and expanders run
+independently, so this trades some solver time for growth; making
+publication and selection cheaper (or native) recovers it. Post-search time
+grows with the tree (about 1.9 s). `OBSCURO_SHARED_LOCK_WORKERS=1` restores
+the old shared-lock scheduling. New tests check that publications happen only
+on the solver thread, that evaluated work is published at join, and that node
+caps and evaluator errors are reported.
+

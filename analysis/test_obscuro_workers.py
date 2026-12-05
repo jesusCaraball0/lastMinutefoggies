@@ -162,3 +162,71 @@ class WorkerTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class SolverOwnedWorkerTests(unittest.TestCase):
+    """The solver thread owns the tree: it selects and publishes; expanders only evaluate."""
+    def setUp(self):
+        SlowEvaluator.created=[]
+
+    def solve(self,native,workers,until):
+        count=0
+        while time.monotonic()<until:
+            native.step()
+            count+=1
+            workers.notify_solver()
+            time.sleep(.001)
+        return count
+
+    def test_publications_happen_on_the_solver_thread_and_are_complete(self):
+        native=native_tree();native.step()
+        published=[]
+        original=native.publish_expansion
+        def record(history,expansion):
+            published.append(threading.get_ident())
+            return original(history,expansion)
+        native.publish_expansion=record
+        deadline=time.monotonic()+.2
+        with GrowingWorkers(native,SlowEvaluator,True,deadline=deadline,solver_owned=True) as workers:
+            count=self.solve(native,workers,workers.expand_until)
+            status=workers.stop_and_join()
+        self.assertGreater(count,2)
+        self.assertGreater(status['publications'],1)
+        self.assertEqual(set(published),{threading.get_ident()})
+        self.assertEqual(status['inflight'],0)
+        self.assertFalse(status['errors'])
+        self.assertTrue(all(e.closed for e in SlowEvaluator.created))
+        self.assertTrue(all(e.thread!=threading.get_ident() for e in SlowEvaluator.created if e.calls))
+        self.assertEqual(len(native.nodes),len(native.node_ids))
+        snap=native.snapshot()
+        evaluate_partial(snap)
+
+    def test_finished_work_is_published_at_join(self):
+        native=native_tree();native.step()
+        deadline=time.monotonic()+.5
+        workers=GrowingWorkers(native,SlowEvaluator,True,deadline=deadline,solver_owned=True)
+        workers.__enter__()
+        workers.notify_solver()   # select the root
+        time.sleep(.05)           # evaluated, not yet published
+        self.assertEqual(native.nodecount,1)
+        status=workers.stop_and_join()
+        self.assertEqual(status['publications'],1)
+        self.assertEqual(native.nodecount,21)
+        self.assertEqual(status['inflight'],0)
+
+    def test_node_cap_and_errors_are_reported(self):
+        native=native_tree(max_nodes=10);native.step()
+        with GrowingWorkers(native,SlowEvaluator,True,deadline=time.monotonic()+.1,solver_owned=True) as workers:
+            self.solve(native,workers,time.monotonic()+.05)
+            status=workers.stop_and_join()
+        self.assertTrue(status['node_limit'])
+        self.assertEqual(native.nodecount,1)
+        native=native_tree();native.step()
+        class Broken(SlowEvaluator):
+            def children(self,b,c):raise RuntimeError('test evaluator failure')
+        workers=GrowingWorkers(native,Broken,True,deadline=time.monotonic()+.1,solver_owned=True)
+        workers.__enter__()
+        self.solve(native,workers,time.monotonic()+.03)
+        with self.assertRaisesRegex(GrowingWorkerError,'test evaluator failure'):
+            workers.stop_and_join()
+        self.assertTrue(all(e.closed for e in SlowEvaluator.created))

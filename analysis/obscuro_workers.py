@@ -7,6 +7,7 @@ by one validated publication. This is scheduling plumbing, not a solver change.
 from __future__ import annotations
 
 import math
+import queue
 import random
 import threading
 import time
@@ -23,7 +24,7 @@ class GrowingWorkerError(RuntimeError):
 class GrowingWorkers:
     def __init__(self, native, evaluator_factory, perspective, *, deadline,
                  budget_seconds=None, refine_fraction=.1, max_iterations=100000,
-                 seed=None):
+                 seed=None, solver_owned=False):
         started = time.monotonic()
         if (not callable(evaluator_factory) or type(perspective) is not bool
                 or not isinstance(deadline, (int, float)) or not math.isfinite(deadline)
@@ -43,6 +44,15 @@ class GrowingWorkers:
         self._started = False
         self._reported_errors = False
         self._seed = native.seed if seed is None else seed
+        # solver_owned: the caller's solver thread is the only thread that
+        # touches the tree. It selects histories and publishes finished
+        # expansions in notify_solver(); expanders only build and evaluate
+        # children from immutable records, so they never wait on the tree lock.
+        self.solver_owned = bool(solver_owned)
+        self._tasks, self._results = queue.Queue(), queue.Queue()
+        self._select_rng = random.Random(self._seed+7919)
+        self._select_player = 0
+        self._outstanding_target = 4
         self._status = dict(worker_count=2, publications=0, attempts=0, duplicates=0,
             select_none=0, evaluations=0, inflight=0, errors=[], node_limit=False,
             evaluator_identities=[None, None],
@@ -62,14 +72,117 @@ class GrowingWorkers:
         if self._started:
             raise RuntimeError('GrowingWorkers can be started only once')
         self._started = True
-        self._threads = [threading.Thread(target=self._expand, args=(i,),
+        target = self._expand_owned if self.solver_owned else self._expand
+        self._threads = [threading.Thread(target=target, args=(i,),
                           name='obscuro-expander-%s' % i, daemon=False) for i in range(2)]
         for thread in self._threads:
             thread.start()
         return self
 
     def notify_solver(self):
-        self._wake.set()
+        if self.solver_owned:
+            self.service()
+        else:
+            self._wake.set()
+
+    # --- solver-owned mode -------------------------------------------------
+    def _publish_result(self, history, expansion):
+        self._inflight.discard(history)
+        self._status['inflight'] = len(self._inflight)
+        if isinstance(expansion, BaseException):
+            if isinstance(expansion, ResourceLimit):
+                self._status['node_limit'] = True
+            else:
+                self._status['errors'].append('%s: %s' % (type(expansion).__name__, expansion))
+            self._stop.set()
+            return
+        self._status['evaluations'] += 1
+        if self.native.nodes[history].role != 'leaf':
+            self._status['duplicates'] += 1
+            return
+        try:
+            self.native.publish_expansion(history, expansion)
+        except ResourceLimit:
+            self._status['node_limit'] = True
+            self._stop.set()
+            return
+        now = time.monotonic()
+        self._status['publications'] += 1
+        self._status['last_publication'] = now
+        if now > self.deadline:
+            self._status['late_publications'] += 1
+            self._status['deadline_overrun_seconds'] = max(
+                self._status['deadline_overrun_seconds'], now-self.deadline)
+
+    def service(self):
+        """Caller (solver) thread: publish finished work, then queue selections."""
+        while True:
+            try:
+                history, expansion = self._results.get_nowait()
+            except queue.Empty:
+                break
+            self._publish_result(history, expansion)
+        if self._stop.is_set() or time.monotonic() >= self.expand_until:
+            return
+        while (len(self._inflight) < self._outstanding_target
+               and self._status['attempts'] < self.max_iterations):
+            self._status['attempts'] += 1
+            history = self.native.select_history(self._select_player, self._select_rng)
+            self._select_player = 1-self._select_player
+            if history is None:
+                self._status['select_none'] += 1
+                break
+            if history in self._inflight:
+                self._status['duplicates'] += 1
+                break
+            self._inflight.add(history)
+            self._status['inflight'] = len(self._inflight)
+            self._tasks.put((history, self.native.records[history]))
+
+    def _expand_owned(self, index):
+        evaluator = None
+        try:
+            if time.monotonic() >= self.expand_until:
+                return
+            evaluator = self.evaluator_factory()
+            strict = getattr(self.native, 'strict', True)
+            while not self._stop.is_set():
+                try:
+                    history, record = self._tasks.get(timeout=.005)
+                except queue.Empty:
+                    continue
+                try:
+                    result = ChessExpander({history: record}, evaluator, self.perspective,
+                                           strict=strict)(history)
+                except Exception as error:  # reported by the solver thread
+                    result = error
+                self._results.put((history, result))
+        except Exception as error:
+            with self.lock:
+                self._status['errors'].append('%s: %s' % (type(error).__name__, error))
+            self._stop.set()
+        finally:
+            self._close_evaluator(evaluator, index)
+
+    def _close_evaluator(self, evaluator, index):
+        if evaluator is None:
+            return
+        identity = getattr(evaluator, 'identity', None)
+        if callable(identity):
+            try:
+                captured = identity()
+                with self.lock:
+                    self._status['evaluator_identities'][index] = captured
+            except Exception as error:
+                with self.lock:
+                    self._status['errors'].append('evaluator identity: '+str(error))
+        close = getattr(evaluator, 'close', None)
+        if callable(close):
+            try:
+                close()
+            except Exception as error:
+                with self.lock:
+                    self._status['errors'].append('evaluator close: '+str(error))
 
     def _expand(self, index):
         evaluator = None
@@ -165,6 +278,21 @@ class GrowingWorkers:
         self._wake.set()
         for thread in self._threads:
             thread.join()
+        if self.solver_owned:
+            # Publish every finished evaluation; drop selections never started.
+            while True:
+                try:
+                    history, expansion = self._results.get_nowait()
+                except queue.Empty:
+                    break
+                self._publish_result(history, expansion)
+            while True:
+                try:
+                    history, _ = self._tasks.get_nowait()
+                except queue.Empty:
+                    break
+                self._inflight.discard(history)
+            self._status['inflight'] = len(self._inflight)
         self._status['stopped'] = True
         status = self.status
         if status['errors'] and not self._reported_errors:

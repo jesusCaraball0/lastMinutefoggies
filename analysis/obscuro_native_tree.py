@@ -83,7 +83,7 @@ def build_tree(native, perspective, rng):
             by_action = {e.action: e.child for e in n.edges}
             children = [index[by_action[a]] for a in native.actions[(actor, n.infosets[actor])]]
         nodes.append((-1 if parent is None else index[parent], slot, _ROLE[n.role], actor,
-                      native.node_ids[h], iset, children, probs))
+                      native.node_ids[h], iset, children, probs, n.infosets[0], n.infosets[1]))
         if n.role == 'leaf' and h in records:
             r = records[h]
             payloads.append((index[h], r.fen, list(r.positions),
@@ -116,12 +116,36 @@ def build_tree(native, perspective, rng):
 
 def apply_log(native, tree, hist, perspective):
     """Replay Rust publications into ``native`` (non-strict publish_expansion)."""
-    records = native.records
-    nodes, evidence, boundary = native.nodes, native.evidence, native.boundary_actors
     for p, s, i in tree.take_infosets():
         native.infosets[(p, s)] = i
-    for parent_index, first, kids in tree.take_log():
-        history = hist[parent_index]
+    def place(parent_index, i, child):
+        hist.append(child)
+    _replay(native, ((parent, first, kids) for parent, first, kids in tree.take_log()),
+            lambda i: hist[i], place, perspective)
+    from analysis.obscuro_growing import _NewSet
+    native.new = _NewSet((hist[i] for i in tree.new_list()), native._parents)
+    sync_roots(native, tree)
+
+
+def sync_roots(native, tree):
+    """Copy solver iteration count and root optimizer state back to Python."""
+    native.iteration = tree.iteration
+    native.last_values = tree.last_values
+    if not native.plain:
+        import numpy as np
+        r, last, mm_r, mm_last, margins = tree.root_state()
+        native._roots.r, native._roots.last = np.array(r, dtype=float), np.array(last, dtype=float)
+        native._roots.mm_r, native._roots.mm_last = np.array(mm_r, dtype=float), np.array(mm_last, dtype=float)
+        native._last_margins = margins
+    native._fpolicy = None
+    native._cache = None
+
+
+def _replay(native, entries, name, place, perspective):
+    records = native.records
+    nodes, evidence, boundary = native.nodes, native.evidence, native.boundary_actors
+    for parent_index, first, kids in entries:
+        history = name(parent_index)
         parent, record = nodes[history], records[history]
         actor = boundary[history]
         key = (actor, parent.infosets[actor])
@@ -150,7 +174,7 @@ def apply_log(native, tree, hist, perspective):
             native.active.add(child)
             if not terminal:
                 boundary[child] = cactor
-            hist.append(child)
+            place(parent_index, i, child)
             edges.append(Edge(action, child))
         native.actions[key] = tuple(e.action for e in edges)
         nodes[history] = HistoryNode(parent.history, parent.state, parent.infosets,
@@ -158,20 +182,54 @@ def apply_log(native, tree, hist, perspective):
         del boundary[history]
         native._fvalue.pop(history, None)
         native.revision += 1
-    from analysis.obscuro_growing import _NewSet
-    native.new = _NewSet((hist[i] for i in tree.new_list()), native._parents)
-    sync_roots(native, tree)
 
 
-def sync_roots(native, tree):
-    """Copy solver iteration count and root optimizer state back to Python."""
-    native.iteration = tree.iteration
-    native.last_values = tree.last_values
-    if not native.plain:
-        import numpy as np
-        r, last, mm_r, mm_last, margins = tree.root_state()
-        native._roots.r, native._roots.last = np.array(r, dtype=float), np.array(last, dtype=float)
-        native._roots.mm_r, native._roots.mm_last = np.array(mm_r, dtype=float), np.array(mm_last, dtype=float)
-        native._last_margins = margins
-    native._fpolicy = None
-    native._cache = None
+def retain(native, tree, hist, our_info, k, perspective):
+    """Native IncrementalChessSession._retain for a fast-committed search.
+
+    Returns (nodes, evidence, policies, boundary, records, groups, current) for
+    the retained subtree, replaying only the publications on its paths."""
+    from analysis.obscuro_native_adapter import _simplex
+    from analysis.obscuro_resolve import GiftTerm, ReachGift, RootGroup, UndefinedBlueprintValue
+    try:
+        current, active, groups, entries = tree.retain(native.engine, our_info, k)
+    except ValueError:
+        raise
+    if not current:
+        return {}, {}, {}, {}, {}, [], []
+    for p, s, i in tree.take_infosets():
+        native.infosets[(p, s)] = i
+    names = dict(enumerate(hist))
+    def place(parent_index, i, child):
+        names[first_child[parent_index] + i] = child
+    first_child = {parent: fc for parent, fc, _ in entries}
+    _replay(native, (entry for _, _, entry in entries), names.__getitem__, place, perspective)
+    keep = [names[i] for i in active]
+    nodes = {h: native.nodes[h] for h in keep}
+    evidence = {h: native.evidence[h] for h in keep}
+    records = {h: native.records[h] for h in keep}
+    boundary = {h: native.boundary_actors[h] for h in keep if nodes[h].role == 'leaf'}
+    policies = {}
+    for h, n in nodes.items():
+        if n.role in ('us', 'opponent'):
+            p = 0 if n.role == 'us' else 1
+            key = (p, n.infosets[p])
+            if key not in policies:
+                labels = native.actions[key]
+                policies[key] = _simplex(labels, tree.strategy_with(native.engine, native.infosets[key], len(labels)))
+    F = Fraction
+    profile_id = 'native-tree-%s' % native.iteration
+    out = []
+    for info, rows, cfv, path in sorted(groups):
+        rows = sorted((names[h], c, u, o) for h, c, u, o in rows)
+        normalizer = sum((F(c)*F(u) for _, c, u, _ in rows), F(0))
+        if not normalizer:
+            raise UndefinedBlueprintValue('Opponent root has zero counterfactual reach')
+        histories = tuple(h for h, *_ in rows)
+        terms = tuple(GiftTerm(j, a, F(v), F(av), max(F(0), F(av)-F(v))) for j, a, v, av in path)
+        gift = ReachGift(profile_id, histories, terms)
+        chance = tuple((h, F(c)*F(u)/normalizer) for h, c, u, _ in rows)
+        out.append(RootGroup(info, histories, chance, F(cfv)/normalizer-sum((t.contribution_us for t in terms), F(0)),
+                             F(rows[0][3]), 'retained old partial-profile conditional value minus reach gift (native)',
+                             gift))
+    return nodes, evidence, policies, boundary, records, out, sorted(names[h] for h in current)

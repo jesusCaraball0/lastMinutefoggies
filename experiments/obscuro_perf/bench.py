@@ -71,7 +71,10 @@ def main():
                     # The engine's tree has no positive-reach continuation for a
                     # move it did not choose; carryover would be undefined. Reset
                     # the blueprint so throughput is still measured on this trajectory.
-                    session.saved, session.records, session.previous_value = None, {}, None
+                    if hasattr(session, 'reset_blueprint'):
+                        session.reset_blueprint()
+                    else:
+                        session.saved, session.records, session.previous_value = None, {}, None
                     rows[-1]['reset_after'] = True
                 tracker.record_move(chess.Move.from_uci(move))
                 tracker.observe(nxt['white'])

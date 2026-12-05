@@ -60,7 +60,9 @@ class IncrementalChessSession:
         self.workers = workers
 
     def _prepare(self, belief, rng):
-        old = self.saved
+        carry, self._carry = getattr(self, '_carry', None), None
+        self._carry_retained = set()
+        old = self.saved if self.saved is not None else carry
         initial_value = None
         if old is None:
             # Initial GT-CFR blueprint: the public game's known start is one
@@ -72,7 +74,13 @@ class IncrementalChessSession:
         groups, current = [], []
         self.retention_reset = None
         try:
-            if old is not None:
+            if carry is not None and old is carry:
+                from analysis.obscuro_native_tree import retain
+                native, tree, hist = carry
+                nodes, evidence, policies, boundary, records, groups, current = retain(
+                    native, tree, hist, _infoset(0, belief.current_private), self.k, belief.perspective)
+                self._carry_retained = set(nodes)
+            elif old is not None:
                 nodes, evidence, policies, boundary, records, groups, current = self._retain(old, belief)
         except UndefinedBlueprintValue as error:
             # The opponent reached an infoset our previous profile gave zero
@@ -166,6 +174,11 @@ class IncrementalChessSession:
             self._tree_evaluators = [evaluator_for(self.evaluator) for _ in range(2)]
         return self._tree_evaluators
 
+    def reset_blueprint(self):
+        """Forget the carried blueprint (Python snapshot or native tree)."""
+        self.saved, self.records, self.previous_value = None, {}, None
+        self._carry = None
+
     def close_native(self):
         for e in getattr(self, '_tree_evaluators', None) or ():
             e.close()
@@ -187,7 +200,7 @@ class IncrementalChessSession:
             apply_log(native, tree, hist, perspective)
         else:
             sync_roots(native, tree)
-        self._tree = tree
+        self._tree, self._tree_hist = tree, hist
         cache = {}
         for elapsed, support in tree.take_timed():
             key = tuple(support)
@@ -210,8 +223,8 @@ class IncrementalChessSession:
         previous-search value is the same entry-conditional expectation
         evaluate_partial gives, from native frontier values. OBSCURO_NATIVE_AUDIT=1
         replays the tree into Python and runs the full audited path instead.
-        The searched tree is not carried to the next turn yet: the next search
-        starts from freshly sampled roots, as after a blueprint reset."""
+        The searched tree is kept natively; the next turn's _prepare retains
+        its knowledge-set subtree (obscuro_native_tree.retain)."""
         from analysis.obscuro_commit import purify
         from analysis.obscuro_native_adapter import _simplex
         tree = self._tree
@@ -244,6 +257,9 @@ class IncrementalChessSession:
             raise ValueError('Previous-search expectation needs positive continuation entry mass')
         value = Fraction(sum(w*v for w, v in zip(weights, values))/entered)
         self.saved, self.records, self.previous_value = None, {}, value
+        # Native carryover (opt-in until the retained tree is rebuilt natively:
+        # rebuilding large retained subtrees in Python costs 5-33 s per turn).
+        self._carry = (native, tree, self._tree_hist) if os.environ.get('OBSCURO_NATIVE_CARRY') == '1' else None
         self.turn += 1
         max_depth, mean_depth, acting = tree.tree_stats()
         phases['commit'] = time.monotonic()-phase_started
@@ -251,7 +267,8 @@ class IncrementalChessSession:
             phase_seconds=phases, setup_seconds=setup_seconds,
             loop_seconds_including_setup=loop_seconds,
             post_search_seconds=(time.monotonic_ns()-started)/10**9-loop_seconds,
-            retained_nodes=0, retained_acting_infosets=0, retention_reset=self.retention_reset,
+            retained_nodes=len(getattr(self, '_carry_retained', ())), retained_acting_infosets=None,
+            retention_reset=self.retention_reset,
             initial_frontier_roots=len(native.frontier), initial_current_roots=None,
             acting_infosets=acting, max_frontier_depth=max_depth, mean_leaf_frontier_depth=mean_depth,
             search_resource_limited=resource_limited, workers=self.workers, worker_status=worker_status,

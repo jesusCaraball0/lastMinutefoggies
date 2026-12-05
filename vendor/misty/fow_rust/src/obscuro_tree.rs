@@ -474,6 +474,8 @@ struct TNode {
     children: Vec<u32>,
     probs: Vec<f64>,
     payload: Option<Arc<Payload>>,
+    /// Both players' infoset strings (ids into TreeState::info_strs).
+    info: [u32; 2],
 }
 
 struct Group {
@@ -502,6 +504,16 @@ struct Status {
     step_seconds: f64,
 }
 
+#[derive(Default)]
+struct Retained {
+    current: Vec<u32>,
+    active: Vec<u32>,
+    /// (opponent infoset, [(history, chance, us, opponent reach)], cfv,
+    ///  gift path [(infoset, action, cfv, action cfv)])
+    groups: Vec<(String, Vec<(u32, f64, f64, f64)>, f64, Vec<(String, String, f64, f64)>)>,
+    entries: Vec<usize>,
+}
+
 struct TreeState {
     nodes: Vec<TNode>,
     is_new: Vec<bool>,
@@ -526,8 +538,11 @@ struct TreeState {
     perspective: bool,
     max_nodes: usize,
     rng: Mt19937,
-    /// (parent tree index, first native child id, children)
-    log: Vec<(u32, u32, Vec<ChildOut>)>,
+    /// (parent tree index, first child tree index, first native child id, children)
+    log: Vec<(u32, u32, u32, Vec<ChildOut>)>,
+    log_cursor: usize,
+    info_strs: Vec<String>,
+    info_ids: FxHashMap<String, u32>,
     timed: Vec<(f64, Vec<u32>)>,
     status: Status,
 }
@@ -547,6 +562,16 @@ impl TreeState {
         self.next_iset += 1;
         self.intern.insert((player, info.to_string()), i);
         self.added_infosets.push((player, info.to_string(), i));
+        i
+    }
+
+    fn info_id(&mut self, s: &str) -> u32 {
+        if let Some(&i) = self.info_ids.get(s) {
+            return i;
+        }
+        let i = self.info_strs.len() as u32;
+        self.info_strs.push(s.to_string());
+        self.info_ids.insert(s.to_string(), i);
         i
     }
 
@@ -782,8 +807,10 @@ impl TreeState {
             }
         }
         let mut ids = Vec::with_capacity(kids.len());
+        let first_child = self.nodes.len() as u32;
         for (i, c) in kids.iter().enumerate() {
             let idx = self.nodes.len() as u32;
+            let info = [self.info_id(&c.info[0]), self.info_id(&c.info[1])];
             self.nodes.push(TNode {
                 native: native_children[i],
                 parent: h,
@@ -794,6 +821,7 @@ impl TreeState {
                 children: Vec::new(),
                 probs: Vec::new(),
                 payload: c.payload.clone(),
+                info,
             });
             self.is_new.push(false);
             self.add_new(idx);
@@ -806,7 +834,7 @@ impl TreeState {
         self.revision += 1;
         // Payloads are not needed in the log (Python rebuilds records).
         let kids = kids.into_iter().map(|mut c| { c.payload = None; c }).collect();
-        self.log.push((h, first_native, kids));
+        self.log.push((h, first_child, first_native, kids));
         Ok(Published::Done)
     }
 
@@ -840,6 +868,192 @@ impl TreeState {
             out.push(value[root as usize]);
         }
         out
+    }
+
+    /// Carryover (IncrementalChessSession._retain + partial_retained_root_groups)
+    /// on this searched tree under its final profile and root reach.
+    fn retain(&self, eng: &EqEngine, our_info: &str, k: usize) -> Result<Retained, String> {
+        let n = self.nodes.len();
+        // Root reach (chance, us, opponent): the post-iterate blended weights
+        // (gadget) or the uniform initial-game prior split by opponent infoset.
+        let mut reach = vec![(0.0f64, 0.0f64, 0.0f64); n];
+        let mut stack: Vec<u32> = Vec::new();
+        if self.plain {
+            let mut by_j: FxHashMap<u32, f64> = FxHashMap::default();
+            for (h, w) in self.frontier.iter().zip(&self.plain_weights) {
+                *by_j.entry(self.nodes[*h as usize].info[1]).or_default() += w;
+            }
+            for (h, w) in self.frontier.iter().zip(&self.plain_weights) {
+                let j = by_j[&self.nodes[*h as usize].info[1]];
+                reach[*h as usize] = (w / j, 1.0, j);
+                stack.push(*h);
+            }
+        } else {
+            let q = self.root_weights();
+            for (g, w) in self.groups.iter().zip(&q) {
+                for (h, p) in &g.chance {
+                    reach[*h as usize] = (*p, 1.0, *w);
+                    stack.push(*h);
+                }
+            }
+        }
+        let roots = stack.clone();
+        while let Some(h) = stack.pop() {
+            let node = &self.nodes[h as usize];
+            let (c, u, o) = reach[h as usize];
+            match node.role {
+                CHANCE => for (p, &ch) in node.probs.iter().zip(&node.children) {
+                    reach[ch as usize] = (c * p, u, o);
+                    stack.push(ch);
+                },
+                US | OPP => {
+                    let sigma = eng.strategy_n(node.iset, node.children.len());
+                    for (p, &ch) in sigma.iter().zip(&node.children) {
+                        reach[ch as usize] = if node.role == US { (c, u * p, o) } else { (c, u, o * p) };
+                        stack.push(ch);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Values under the final profile.
+        let mut value = vec![0.0f64; n];
+        for &root in &roots {
+            let mut st = vec![(root, false)];
+            while let Some((h, done)) = st.pop() {
+                let node = &self.nodes[h as usize];
+                if node.children.is_empty() {
+                    value[h as usize] = eng.nodes[node.native as usize].leaf_value;
+                    continue;
+                }
+                if !done {
+                    st.push((h, true));
+                    st.extend(node.children.iter().map(|&c| (c, false)));
+                    continue;
+                }
+                let w = if node.role == CHANCE { node.probs.clone() } else { eng.strategy_n(node.iset, node.children.len()) };
+                value[h as usize] = w.iter().zip(&node.children).map(|(p, &c)| p * value[c as usize]).sum();
+            }
+        }
+        let mut out = Retained::default();
+        let Some(&our) = self.info_ids.get(our_info) else { return Ok(out) };
+        let current: Vec<u32> = (0..n as u32).filter(|&h| {
+            let node = &self.nodes[h as usize];
+            node.info[0] == our && (node.role == US || (node.role == LEAF && node.actor == 0))
+        }).collect();
+        if current.is_empty() {
+            return Ok(out);
+        }
+        // I^k: histories at infoset-graph distance < k.
+        let mut known = vec![false; n];
+        for &h in &current {
+            known[h as usize] = true;
+        }
+        for _ in 1..k {
+            let mut parts: [std::collections::HashSet<u32>; 2] = Default::default();
+            for h in 0..n {
+                if known[h] {
+                    parts[0].insert(self.nodes[h].info[0]);
+                    parts[1].insert(self.nodes[h].info[1]);
+                }
+            }
+            let mut changed = false;
+            for h in 0..n {
+                if !known[h] && (parts[0].contains(&self.nodes[h].info[0]) || parts[1].contains(&self.nodes[h].info[1])) {
+                    known[h] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut active = vec![false; n];
+        let mut st: Vec<u32> = (0..n as u32).filter(|&h| known[h as usize]).collect();
+        while let Some(h) = st.pop() {
+            if !active[h as usize] {
+                active[h as usize] = true;
+                st.extend(self.nodes[h as usize].children.iter().copied());
+            }
+        }
+        let frontier: Vec<u32> = (0..n as u32).filter(|&h| {
+            let p = self.nodes[h as usize].parent;
+            active[h as usize] && (p == NONE || !active[p as usize])
+        }).collect();
+        // Opponent infoset members over the whole old tree.
+        let mut members: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for h in 0..n as u32 {
+            members.entry(self.nodes[h as usize].info[1]).or_default().push(h);
+        }
+        let mut grouped: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for &h in &frontier {
+            grouped.entry(self.nodes[h as usize].info[1]).or_default().push(h);
+        }
+        let cfv_of = |j: u32| -> (f64, Vec<f64>) {
+            let hs = &members[&j];
+            let w = |h: u32| { let r = reach[h as usize]; r.0 * r.1 };
+            let cfv: f64 = hs.iter().map(|&h| w(h) * value[h as usize]).sum();
+            let expanded = hs.iter().find(|&&h| self.nodes[h as usize].role == OPP);
+            let actions = match expanded {
+                None => Vec::new(),
+                Some(&e) => (0..self.nodes[e as usize].children.len()).map(|a| hs.iter().map(|&h| {
+                    let node = &self.nodes[h as usize];
+                    w(h) * if node.role == OPP { value[node.children[a] as usize] } else { value[h as usize] }
+                }).sum()).collect(),
+            };
+            (cfv, actions)
+        };
+        for (j, hs) in grouped {
+            let mut all = members[&j].clone();
+            let mut mine = hs.clone();
+            all.sort_unstable();
+            mine.sort_unstable();
+            if all != mine {
+                return Err("incomplete: Retained roots must include the complete old opponent infoset".into());
+            }
+            let path_of = |mut h: u32| -> Vec<(u32, usize)> {
+                let mut path = Vec::new();
+                while self.nodes[h as usize].parent != NONE {
+                    let parent = self.nodes[h as usize].parent;
+                    if self.nodes[parent as usize].role == OPP {
+                        path.push((self.nodes[parent as usize].info[1], self.nodes[h as usize].slot as usize));
+                    }
+                    h = parent;
+                }
+                path.reverse();
+                path
+            };
+            let path = path_of(hs[0]);
+            if hs.iter().any(|&h| path_of(h) != path) {
+                return Err("incomplete: Opponent root group needs one remembered ancestor sequence".into());
+            }
+            let (cfv, _) = cfv_of(j);
+            let mut terms = Vec::new();
+            for (info, slot) in path {
+                let (c, actions) = cfv_of(info);
+                let opp = members[&info].iter().find(|&&h| self.nodes[h as usize].role == OPP).copied().unwrap();
+                let label = self.labels.get(&self.nodes[opp as usize].iset)
+                    .and_then(|l| l.get(slot)).cloned().unwrap_or_default();
+                terms.push((self.info_strs[info as usize].clone(), label, c, actions[slot]));
+            }
+            let rows = hs.iter().map(|&h| { let r = reach[h as usize]; (h, r.0, r.1, r.2) }).collect();
+            out.groups.push((self.info_strs[j as usize].clone(), rows, cfv, terms));
+        }
+        // Publications on the paths to, and inside, the retained subtree.
+        let mut needed = active.clone();
+        for h in 0..n {
+            if active[h] {
+                let mut p = self.nodes[h].parent;
+                while p != NONE && !needed[p as usize] {
+                    needed[p as usize] = true;
+                    p = self.nodes[p as usize].parent;
+                }
+            }
+        }
+        out.entries = self.log.iter().enumerate().filter(|(_, e)| needed[e.0 as usize]).map(|(i, _)| i).collect();
+        out.current = current;
+        out.active = (0..n as u32).filter(|&h| active[h as usize]).collect();
+        Ok(out)
     }
 
     fn record_timed(&mut self, eng: &EqEngine, root: Option<(u32, usize)>, elapsed: f64) {
@@ -1073,13 +1287,27 @@ impl Loop<'_> {
 // ---------------------------------------------------------------------------
 // Python surface.
 
+type ChildTuple = (String, String, String, bool, u64, Option<u8>, String, String, f64, i8, String, String);
+/// (parent index, first native child id, children); children get consecutive
+/// tree indices in publication order.
+type LogEntry = (u32, u32, Vec<ChildTuple>);
+
+fn log_entry(e: &(u32, u32, u32, Vec<ChildOut>)) -> LogEntry {
+    let (h, _first_child, first_native, kids) = e;
+    (*h, *first_native, kids.iter().map(|c| {
+        (c.action.clone(), c.fen.clone(), c.key.placement.clone(), c.key.turn, c.key.rights, c.key.ep,
+         c.obs_white.clone(), c.obs_black.clone(), c.value, if c.terminal { -1 } else { c.actor as i8 },
+         c.info[0].clone(), c.info[1].clone())
+    }).collect())
+}
+
 #[pyclass(unsendable)]
 pub struct ObscuroTree {
     st: TreeState,
     engine: Option<EqEngine>,
 }
 
-type NodeSpec = (i64, u32, u8, u8, u32, u32, Vec<u32>, Vec<f64>);
+type NodeSpec = (i64, u32, u8, u8, u32, u32, Vec<u32>, Vec<f64>, String, String);
 type PayloadSpec = (u32, String, Vec<(String, bool, u64, Option<u8>)>, Vec<(String, String)>, Vec<(String, String)>);
 
 fn take_engine(engine: &Bound<'_, EqEngine>) -> EqEngine {
@@ -1115,7 +1343,19 @@ impl ObscuroTree {
         }
         let count = nodes.len();
         let mut tnodes = Vec::with_capacity(count);
-        for (parent, slot, role, actor, native, iset, children, probs) in nodes {
+        let mut info_strs: Vec<String> = Vec::new();
+        let mut info_ids: FxHashMap<String, u32> = FxHashMap::default();
+        let mut sid = |s: String| -> u32 {
+            if let Some(&i) = info_ids.get(&s) {
+                return i;
+            }
+            let i = info_strs.len() as u32;
+            info_ids.insert(s.clone(), i);
+            info_strs.push(s);
+            i
+        };
+        for (parent, slot, role, actor, native, iset, children, probs, i0, i1) in nodes {
+            let info = [sid(i0), sid(i1)];
             if role > CHANCE || children.iter().any(|&c| c as usize >= count) {
                 return Err(PyValueError::new_err("bad node spec"));
             }
@@ -1129,6 +1369,7 @@ impl ObscuroTree {
                 children,
                 probs,
                 payload: None,
+                info,
             });
         }
         for (idx, fen, positions, e0, e1) in payloads {
@@ -1173,6 +1414,9 @@ impl ObscuroTree {
             max_nodes,
             rng: Mt19937::from_state(&rng_words, rng_index),
             log: Vec::new(),
+            log_cursor: 0,
+            info_strs,
+            info_ids,
             timed: Vec::new(),
             status: Status::default(),
         };
@@ -1286,14 +1530,10 @@ impl ObscuroTree {
     /// id, [(action, fen, placement, turn, rights, key_ep, obs_white,
     /// obs_black, value, actor or -1 for terminal, info0, info1)]).
     #[allow(clippy::type_complexity)]
-    fn take_log(&mut self) -> Vec<(u32, u32, Vec<(String, String, String, bool, u64, Option<u8>, String, String, f64, i8, String, String)>)> {
-        std::mem::take(&mut self.st.log).into_iter().map(|(h, first, kids)| {
-            (h, first, kids.into_iter().map(|c| {
-                let [i0, i1] = c.info;
-                (c.action, c.fen, c.key.placement, c.key.turn, c.key.rights, c.key.ep, c.obs_white, c.obs_black,
-                 c.value, if c.terminal { -1 } else { c.actor as i8 }, i0, i1)
-            }).collect())
-        }).collect()
+    fn take_log(&mut self) -> Vec<LogEntry> {
+        let start = self.st.log_cursor;
+        self.st.log_cursor = self.st.log.len();
+        self.st.log[start..].iter().map(log_entry).collect()
     }
 
     fn frontier_values(&self) -> PyResult<Vec<f64>> {
@@ -1326,6 +1566,19 @@ impl ObscuroTree {
             stack.extend(n.children.iter().map(|&c| (c, d + 1)));
         }
         (max, if count > 0 { sum as f64 / count as f64 } else { 0.0 }, self.st.labels.len())
+    }
+
+    /// Carryover data for the next turn (see TreeState::retain). Errors:
+    /// ValueError for incomplete groups (as the Python path).
+    #[allow(clippy::type_complexity)]
+    fn retain(&self, engine: &Bound<'_, EqEngine>, our_info: &str, k: usize)
+        -> PyResult<(Vec<u32>, Vec<u32>, Vec<(String, Vec<(u32, f64, f64, f64)>, f64, Vec<(String, String, f64, f64)>)>, Vec<(u32, u32, LogEntry)>)> {
+        let r = self.st.retain(&engine.borrow(), our_info, k).map_err(PyValueError::new_err)?;
+        let entries = r.entries.iter().map(|&i| {
+            let e = &self.st.log[i];
+            (e.0, e.1, log_entry(e))
+        }).collect();
+        Ok((r.current, r.active, r.groups, entries))
     }
 
     fn take_infosets(&mut self) -> Vec<(u8, String, u32)> {

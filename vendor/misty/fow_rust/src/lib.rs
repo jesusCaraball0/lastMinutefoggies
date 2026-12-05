@@ -2218,6 +2218,11 @@ struct ActionStats {
     /// PCFR+ average-strategy numerator: sum over cf passes t of
     /// t^2 * own reach * played probability (diagnostic only).
     strategy_sum: f64,
+    /// Frozen pass: cf-reach weighted child value accumulated this pass, and the
+    /// resulting conditional action value u(x,y|I,a) of the latest pass in which
+    /// the owner traversed I with positive counterfactual reach (C.4 Q-bar).
+    cond_sum: f64,
+    cond_value: f64,
 }
 
 /// Per-infoset CFR state — one map of per-action stats, mirroring the six
@@ -2243,6 +2248,8 @@ struct EqInfoset {
     /// Shared by seed_expansion(local=true) and seed_expansion_once; cleared by
     /// optimizer reset/remap independently of retained PUCT action maps.
     seeded: bool,
+    /// True once a frozen pass produced conditional action values here.
+    cond_valid: bool,
 }
 
 #[pyclass]
@@ -2630,6 +2637,12 @@ fn eq_traverse_cf(
 struct EqContribution {
     visits: u64,
     actions: FxHashMap<u32, ActionStats>,
+    /// Owner counterfactual reach summed over expanded member histories.
+    norm: f64,
+    /// Unexpanded (leaf) member histories of an expanded infoset: their
+    /// constant leaf value applies to every action (partial-infoset Q-bar).
+    leaf_sum: f64,
+    leaf_norm: f64,
 }
 
 fn eq_collect_frozen(
@@ -2645,7 +2658,16 @@ fn eq_collect_frozen(
         return if traverser_white { node.terminal_val_white } else { -node.terminal_val_white };
     }
     if node.child_nodes.is_empty() || scope.is_some_and(|s| !s.contains(&node_id)) {
-        return if traverser_white == perspective_white { node.leaf_value } else { -node.leaf_value };
+        let value = if traverser_white == perspective_white { node.leaf_value } else { -node.leaf_value };
+        if node.child_nodes.is_empty() && node.chance.is_none() && node.to_move_white == traverser_white
+            && infosets.get(node.infoset as usize).is_some_and(|i| !i.actions.is_empty()) {
+            // Unexpanded member of an expanded own infoset (diagnostic only:
+            // never touches regrets/predictors).
+            let c = contributions.entry(node.infoset as usize).or_default();
+            c.leaf_sum += cf_reach * value;
+            c.leaf_norm += cf_reach;
+        }
+        return value;
     }
     if let Some(probabilities) = &node.chance {
         return node.child_nodes.iter().zip(probabilities).map(|(&child, &p)| {
@@ -2664,10 +2686,12 @@ fn eq_collect_frozen(
     let value: f64 = strategy.iter().zip(&values).map(|(p, v)| p * v).sum();
     let contribution = contributions.entry(iset).or_default();
     contribution.visits += 1;
+    if own { contribution.norm += cf_reach; }
     for (i, &key) in node.child_keys.iter().enumerate() {
         let stats = contribution.actions.entry(key).or_default();
         stats.last_strategy = strategy[i];
         if own {
+            stats.cond_sum += cf_reach * values[i];
             stats.last_regret += cf_reach * (values[i] - value);
             stats.visit_count += 1;
             stats.value_sum += values[i];
@@ -2681,10 +2705,20 @@ fn eq_apply_frozen(infosets: &mut [EqInfoset], contributions: FxHashMap<usize, E
     for (iset, contribution) in contributions {
         let im = &mut infosets[iset];
         im.visits += contribution.visits;
+        let norm = contribution.norm + contribution.leaf_norm;
+        if norm > 0.0 && owners.get(&iset).map_or(im.owner_white == Some(update_white) || contribution.norm == 0.0, |o| *o == update_white) {
+            // C.4 conditional values of this pass: expanded members' child
+            // values plus unexpanded members' constant leaf value.
+            for (key, stats) in im.actions.iter_mut() {
+                let own = contribution.actions.get(key).map_or(0.0, |d| d.cond_sum);
+                stats.cond_value = (own + contribution.leaf_sum) / norm;
+            }
+            im.cond_valid = true;
+        }
         for (key, delta) in contribution.actions {
             let stats = im.actions.entry(key).or_default();
             stats.last_strategy = delta.last_strategy;
-            if owners[&iset] == update_white {
+            if owners.get(&iset) == Some(&update_white) {
                 im.seeded = true;
                 im.owner_white = Some(update_white);
                 stats.regret = (stats.regret + delta.last_regret).max(0.0);
@@ -4307,6 +4341,15 @@ impl EqEngine {
     }
 
     // --- solution / snapshot accessors (read-side, for parity + extraction) ---
+
+    /// C.4 conditional action values u(x,y|I,a) from the latest frozen pass in
+    /// which I's owner traversed it with positive counterfactual reach (owner
+    /// perspective), or None if no such pass has happened yet.
+    fn conditional_values(&self, infoset: u32, keys: Vec<u32>) -> Option<Vec<f64>> {
+        let iset = self.infosets.get(infoset as usize)?;
+        if !iset.cond_valid { return None; }
+        keys.iter().map(|k| iset.actions.get(k).map(|a| a.cond_value)).collect()
+    }
 
     fn current_strategy(&self, infoset: u32, keys: Vec<u32>) -> Vec<f64> {
         if (infoset as usize) >= self.infosets.len() {

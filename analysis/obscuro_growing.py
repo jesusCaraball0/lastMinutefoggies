@@ -240,6 +240,29 @@ class _LazyPolicy(dict):
         return value
 
 
+class _NativeConditional:
+    """Mapping view of the engine's per-infoset conditional action values."""
+    def __init__(self, search):
+        self.search, self.cache = search, {}
+
+    def _get(self, key):
+        if key not in self.cache:
+            labels = self.search.actions.get(key)
+            values = None if labels is None else self.search.engine.conditional_values(
+                self.search.infosets[key], list(range(len(labels))))
+            self.cache[key] = None if values is None else dict(zip(labels, values))
+        return self.cache[key]
+
+    def __contains__(self, key):
+        return self._get(key) is not None
+
+    def __getitem__(self, key):
+        value = self._get(key)
+        if value is None:
+            raise KeyError(key)
+        return value
+
+
 class _VectorRootRMs:
     """Figure 9 line 22 / Figure 10 root optimizers, vectorized over the J roots.
 
@@ -357,6 +380,7 @@ class NativeGrowingSearch:
         self._fvalue = {h: float(n.value_us) for h, n in self.nodes.items()
                         if n.role in ('leaf', 'terminal')}
         self._froot = None
+        self.native_conditional = hasattr(self.engine, 'conditional_values')
         self._stats = {}
         self._root_stats = None if plain else _ExpansionStats(tuple(g.infoset for g in self.groups))
         self._cache = None
@@ -401,7 +425,9 @@ class NativeGrowingSearch:
         else:
             player = self.boundary_actors[history] if n.role == 'leaf' else 0 if n.role == 'us' else 1
             key = (player, n.infosets[player])
-            native_id = self.engine.add_node(player == 0, False, 0, float(n.value_us or 0), self._infoset(*key))
+            # add_node(to_move_white, is_terminal, leaf_value, terminal_val_white, infoset):
+            # the evaluator value of an unexpanded node is its LEAF value.
+            native_id = self.engine.add_node(player == 0, False, float(n.value_us or 0), 0.0, self._infoset(*key))
             if n.role != 'leaf':
                 labels = tuple(sorted(e.action for e in n.edges))
                 if key in self.actions and self.actions[key] != labels:
@@ -544,7 +570,8 @@ class NativeGrowingSearch:
             values = self.engine.equilibrium_pass_frozen(list(self.roots), True, player == 0, pass_weights)
             self._fpolicy = None
         if not self.plain:
-            self._roots.update([value+alt for value, alt in zip(values, self._falternate)])
+            self._last_margins = [value+alt for value, alt in zip(values, self._falternate)]
+            self._roots.update(self._last_margins)
         self.iteration += 1
         self._cache = None
         self.last_values = values
@@ -621,18 +648,29 @@ class NativeGrowingSearch:
         if type(player) is not int or player not in (0, 1):
             raise ValueError('Exploring player must be 0 or 1')
         rng = self.rng if rng is None else rng
-        values, conditional = self._conditional()
+        native = self.native_conditional and self.iteration > 0
+        if native:
+            # C.4 Q-bar from the native pass itself (same partial pruning as
+            # the solver), read only along the sampled path. Root margins are
+            # the latest pass's opponent-root values plus alternates.
+            values = None
+            conditional = _NativeConditional(self)
+        else:
+            values, conditional = self._conditional()
         if self.plain:
             history = _sample(self.frontier, self._plain_weights, rng)
         else:
             weights = dict(zip((g.infoset for g in self.groups), self.root_weights_float()))
-            root_values = {g.infoset: -sum(p*values[h] for h, p in chance)+alt
-                           for g, chance, alt in zip(self.groups, self._fchance, self._falternate)}
+            if native:
+                root_values = dict(zip((g.infoset for g in self.groups), self._last_margins))
+            else:
+                root_values = {g.infoset: -sum(p*values[h] for h, p in chance)+alt
+                               for g, chance, alt in zip(self.groups, self._fchance, self._falternate)}
             chosen = (self._root_stats.choose(root_values, weights, rng, True) if player == 1
                       else _sample(tuple(weights), list(weights.values()), rng))
             group = next(g for g in self.groups if g.infoset == chosen)
             history = _sample(tuple(h for h, _ in group.chance), [p for _, p in group.chance], rng)
-        policy = self.current_policy_float()
+        policy = self._fpolicy if self._fpolicy is not None else _LazyPolicy(self)
         while True:
             n = self.nodes[history]
             if n.role == 'terminal' or history in self.new:
@@ -645,6 +683,11 @@ class NativeGrowingSearch:
             actor = 0 if n.role == 'us' else 1
             key = (actor, n.infosets[actor])
             if actor == player:
+                if native and key not in conditional:
+                    # Not yet traversed by its owner with positive reach in a
+                    # native pass (e.g. expanded since): use the exact current
+                    # Python computation for this selection.
+                    native, conditional = False, self._conditional()[1]
                 if key not in conditional:
                     raise ValueError('An expanding infoset needs defined positive-CF conditional values')
                 stats = self._stats.setdefault(key, _ExpansionStats(self.actions[key]))
@@ -737,8 +780,9 @@ class NativeGrowingSearch:
             n = child.node
             p = child.boundary_actor if n.role == 'leaf' else 0
             iset = self._infoset(p, n.infosets[p]) if n.role == 'leaf' else 0
+            # add_node(to_move_white, is_terminal, leaf_value, terminal_val_white, infoset)
             native_children.append(self.engine.add_node(p == 0, n.role == 'terminal',
-                float(n.value_us) if n.role == 'terminal' else 0.0, float(n.value_us), iset))
+                float(n.value_us), float(n.value_us), iset))
         is_new = key not in self.actions
         infoset = self._infoset(*key)
         self.engine.promote_node(self.node_ids[history], actor == 0, infoset,

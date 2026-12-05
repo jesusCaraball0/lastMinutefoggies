@@ -143,6 +143,7 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 4: Misty's byte-identical lean UCI client for SF14 | 5,893 | 5,620 | 891 | 396 | 139.4 | 4.0 |
 | Fix 5: vectorized root optimizers, incremental New-marking | 6,206 | 6,259 | 905 | 595 | 154.8 | 3.4 |
 | Fix 6: evaluator scores only nonterminal children; trusted child histories | 7,277 | 7,235 | 845 | 560 | 181.6 | 4.0 |
+| Fix 7: native C.4 conditional values + **leaf-value bug fix** | 10,266 | 10,138 | 860 | 503 | 268.6 | 7.2 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -194,3 +195,28 @@ re-checked for every child, and child FENs are assembled from the already
 computed placement (the equivalence test checks FEN equality). Per-expansion
 worker time fell from about 70 ms to about 30 ms. Raw MultiPV depth 1 in SF14
 costs only about 0.6 ms; the rest was Python.
+
+**Fix 7 (includes a correctness bug fix).** `NativeGrowingSearch` called
+`engine.add_node(to_move, is_terminal, leaf_value, terminal_val, infoset)` with
+the last two values swapped for nonterminal nodes, in both `_compile` and
+`publish_expansion`. Every unexpanded node's SF14 value went into the unused
+terminal slot, so **the native PCFR+ solver saw every unexpanded leaf as 0**
+and learned only from king-capture terminals and the best-child seeds. The
+Python audit layer (`evaluate_partial`, commit receipts, previous-value v*)
+read the correct values, which hid the problem. Verified on the baseline
+code: engine values `[0, 0, ...]` for children evaluated `[0.46, 0.21, ...]`.
+A regression test now checks native leaf values against the evaluator. After
+the fix, decisions mix Resolve and Maxmargin; before, every move was Resolve.
+
+Also in this step: the frozen native pass now accumulates each own infoset's
+counterfactual-reach-weighted child values (including unexpanded members'
+constant leaf values) and stores u(x,y|I,a) for C.4's Q-bar. Selection reads it
+only along the sampled path, plus the latest pass's root margins, instead of
+re-running a full-tree Python traversal after every pass or publication. If an
+infoset has no native value yet, selection falls back to the exact Python
+computation. A test checks native values against the Python reference to 1e-9
+after real chess passes. Selection now uses the values of the latest pass,
+computed under the strategy profile that pass used (u(x^t, y^t | I, a)).
+
+Turn overhead is now visible: the exact audit snapshot and receipts after the
+search add about 1.0–1.4 s, and subgame setup up to 0.8 s. The next fix targets those.

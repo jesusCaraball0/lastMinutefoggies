@@ -96,3 +96,39 @@ class SolverFastPathEquivalence(unittest.TestCase):
                 self.assertAlmostEqual(float(e), rm.policy_float()[1], places=12)
             for a, b in zip(vector.maxmargin(), maxmargin.policy_float()):
                 self.assertAlmostEqual(float(a), b, places=12)
+
+    def test_native_pass_conditional_values_match_python_reference(self):
+        for side in (True, False):
+            s = self._search(side)
+            for _ in range(30):
+                s.step()
+                s.expand_next()
+            compared = 0
+            for _ in range(3):
+                s._cache = None
+                s._fpolicy = None
+                reference = s._conditional()[1]
+                weights = s.root_weights_float()
+                s.engine.equilibrium_pass_frozen(list(s.roots), True, True, weights)
+                for (player, info), row in reference.items():
+                    if player != 0:
+                        continue
+                    labels = s.actions[(player, info)]
+                    native = s.engine.conditional_values(s.infosets[(player, info)], list(range(len(labels))))
+                    self.assertIsNotNone(native)
+                    for a, v in zip(labels, native):
+                        self.assertAlmostEqual(v, float(row[a]), places=9)
+                    compared += 1
+                s.step()
+            self.assertGreater(compared, 3)
+
+
+class NativeLeafValueRegression(unittest.TestCase):
+    def test_unexpanded_children_carry_their_evaluator_value_into_the_native_solver(self):
+        s = SolverFastPathEquivalence()._search(True)
+        edges = s.nodes['start'].edges
+        native = s.engine.root_node_values([s.node_ids[e.child] for e in edges], True)
+        expected = [float(s.nodes[e.child].value_us) for e in edges]
+        self.assertTrue(any(v != 0 for v in expected))
+        for a, b in zip(native, expected):
+            self.assertAlmostEqual(a, b, places=12)

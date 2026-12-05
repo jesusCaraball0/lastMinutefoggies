@@ -6,6 +6,8 @@ the P4 Resolve/Maxmargin gadgets, and does not call the native Misty solver.
 """
 from __future__ import annotations
 
+import contextvars
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property
@@ -36,12 +38,35 @@ class HistoryNode:
         object.__setattr__(self, "infosets", tuple(self.infosets))
 
 
+_TRUSTED_BUILD = contextvars.ContextVar("obscuro_trusted_build", default=False)
+
+
+@contextmanager
+def trusted_build():
+    """Skip re-validating structures the live search built and checked itself.
+
+    Used only by the live session with strict audits off (see
+    OBSCURO_STRICT_AUDIT). Normalization still happens; invariant checks do not.
+    """
+    token = _TRUSTED_BUILD.set(True)
+    try:
+        yield
+    finally:
+        _TRUSTED_BUILD.reset(token)
+
+
+def is_trusted_build():
+    return _TRUSTED_BUILD.get()
+
+
 @dataclass(frozen=True)
 class HistoryForest:
     nodes: tuple[HistoryNode, ...]
 
     def __post_init__(self):
         object.__setattr__(self, "nodes", tuple(self.nodes))
+        if _TRUSTED_BUILD.get():
+            return
         by_id = self.indexed_nodes
         if not by_id or len(by_id) != len(self.nodes):
             raise ValueError("History IDs must be unique; forest cannot be empty")

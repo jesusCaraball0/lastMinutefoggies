@@ -1,0 +1,2282 @@
+//! Native growing search tree for the Obscuro reproduction (Rust tree, phases 2-3).
+//!
+//! Mirrors `analysis/obscuro_growing.NativeGrowingSearch` in its non-strict
+//! live configuration, plus the solver-owned scheduling of
+//! `analysis/obscuro_workers.GrowingWorkers`:
+//!
+//! * expansion = `ChessExpander` + `_child_histories` (children, repetition /
+//!   50-move / king-capture / no-move outcomes, private evidence, sha256
+//!   infoset IDs) with SF14 values from `obscuro_sf::SfEval`;
+//! * publication = `publish_expansion` (infoset interning order, action-set
+//!   consistency, smart regret seed on first expansion of an infoset);
+//! * `step` = Figure 10 iteration (New marking per player, frozen PCFR+ pass,
+//!   checked pass every 64th iteration, root Resolve/Maxmargin PRM+);
+//! * `select` = C.4 expansion selection, using CPython's Mersenne Twister
+//!   draws so a deterministic test can compare it with the Python search.
+//!
+//! The search loop runs one solver (the calling thread, GIL released) and two
+//! expander threads that each own a Stockfish process. Only the solver touches
+//! the tree. Every publication is logged so Python can rebuild its audit
+//! structures (history nodes, records, evidence) after the search.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use rustc_hash::FxHashMap;
+use sha2::{Digest, Sha256};
+
+use crate::obscuro_children::children_of;
+use crate::obscuro_sf::{ObscuroSfEvaluator, SfEval};
+use crate::{EqEngine, Mt19937};
+
+const GAME_OVER: &str = "course-fow/public-game-over";
+const LEAF: u8 = 0;
+const TERMINAL: u8 = 1;
+const US: u8 = 2;
+const OPP: u8 = 3;
+const CHANCE: u8 = 4;
+const NONE: u32 = u32::MAX;
+
+// ---------------------------------------------------------------------------
+// Records: position-key chain and private evidence hash state.
+
+#[derive(Clone, PartialEq, Eq)]
+struct PosKey {
+    placement: String,
+    turn: bool,
+    rights: u64,
+    ep: Option<u8>,
+}
+
+struct Chain {
+    key: PosKey,
+    prev: Option<Arc<Chain>>,
+}
+
+fn occurrences(chain: &Option<Arc<Chain>>, key: &PosKey) -> usize {
+    let mut n = 0;
+    let mut cur = chain.as_ref();
+    while let Some(c) = cur {
+        if c.key == *key {
+            n += 1;
+        }
+        cur = c.prev.as_ref();
+    }
+    n
+}
+
+/// json.dumps(s) with the default ensure_ascii=True.
+fn json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (' '..='~').contains(&c) => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    let _ = write!(out, "\\u{:04x}", unit);
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// PrivateHistory.sha_prefix(): sha256 over the canonical JSON event list
+/// without its closing bracket, plus the event count.
+#[derive(Clone)]
+struct Priv {
+    sha: Sha256,
+    count: usize,
+}
+
+impl Priv {
+    fn from_events(events: &[(String, String)]) -> Priv {
+        let mut p = Priv { sha: Sha256::new(), count: 0 };
+        p.sha.update(b"[");
+        for (k, v) in events {
+            p.push(k, v);
+        }
+        p
+    }
+
+    fn push(&mut self, kind: &str, value: &str) {
+        let mut s = String::with_capacity(value.len() + kind.len() + 8);
+        if self.count > 0 {
+            s.push(',');
+        }
+        s.push('[');
+        json_str(&mut s, kind);
+        s.push(',');
+        json_str(&mut s, value);
+        s.push(']');
+        self.sha.update(s.as_bytes());
+        self.count += 1;
+    }
+
+    /// obscuro_chess_game._infoset(player, private).
+    fn infoset(&self, player: u8) -> String {
+        let mut h = self.sha.clone();
+        h.update(b"]");
+        format!("chess-info/{}/{:x}", player, h.finalize())
+    }
+}
+
+struct Payload {
+    fen: String,
+    chain: Option<Arc<Chain>>,
+    private: [Priv; 2],
+}
+
+struct ChildOut {
+    action: String,
+    fen: String,
+    key: PosKey,
+    obs_white: String,
+    obs_black: String,
+    terminal: bool,
+    value: f64,
+    actor: u8,
+    info: [String; 2],
+    payload: Option<Arc<Payload>>,
+}
+
+/// ChessExpander(strict=False)(history) for one record.
+fn expand(p: &Payload, perspective: bool, eval: &mut SfEval) -> Result<Vec<ChildOut>, String> {
+    let kids = children_of(&p.fen)?;
+    let parent_white = p.fen.split(' ').nth(1) == Some("w");
+    let actor: usize = if parent_white == perspective { 0 } else { 1 };
+    let mut out = Vec::with_capacity(kids.len());
+    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut pending_idx = Vec::new();
+    for c in kids {
+        let key = PosKey { placement: c.placement, turn: c.turn, rights: c.rights, ep: c.key_ep };
+        // referee.outcome order: king capture, repetition, 50-move, no moves.
+        let result: Option<i8> = if c.king_capturable {
+            Some(if c.turn { 1 } else { -1 })
+        } else if occurrences(&p.chain, &key) + 1 >= 3 || c.halfmove >= 100 {
+            Some(0)
+        } else if !c.has_moves {
+            Some(if c.turn { -1 } else { 1 })
+        } else {
+            None
+        };
+        let mut private = p.private.clone();
+        private[actor].push("own_action", &c.uci);
+        let obs = if perspective { [&c.obs_white, &c.obs_black] } else { [&c.obs_black, &c.obs_white] };
+        for player in 0..2 {
+            private[player].push("observation", obs[player]);
+        }
+        if result.is_some() {
+            for pr in private.iter_mut() {
+                pr.push("observation", GAME_OVER);
+            }
+        }
+        let info = [private[0].infoset(0), private[1].infoset(1)];
+        let (terminal, value, child_actor) = match result {
+            // White wins = +1 for a white perspective.
+            Some(r) => (true, if r == 0 { 0.0 } else if (r > 0) == perspective { 1.0 } else { -1.0 }, 255u8),
+            None => {
+                pending.push((c.uci.clone(), c.fen.clone()));
+                pending_idx.push(out.len());
+                (false, 0.0, if c.turn == perspective { 0 } else { 1 })
+            }
+        };
+        let payload = if terminal {
+            None
+        } else {
+            Some(Arc::new(Payload {
+                fen: c.fen.clone(),
+                chain: Some(Arc::new(Chain { key: key.clone(), prev: p.chain.clone() })),
+                private,
+            }))
+        };
+        out.push(ChildOut {
+            action: c.uci,
+            fen: c.fen,
+            key,
+            obs_white: c.obs_white,
+            obs_black: c.obs_black,
+            terminal,
+            value,
+            actor: child_actor,
+            info,
+            payload,
+        });
+    }
+    if !pending.is_empty() {
+        let values = eval.children_for(&p.fen, perspective, &pending)?;
+        for (i, v) in pending_idx.into_iter().zip(values) {
+            if !(-1.0..=1.0).contains(&v) {
+                return Err("Evaluator value outside [-1, 1]".into());
+            }
+            out[i].value = v;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// CPython-compatible sampling helpers.
+
+/// CPython 3.12+ builtin sum() over floats (Neumaier compensation).
+fn py_sum(xs: impl IntoIterator<Item = f64>) -> f64 {
+    let mut f = 0.0f64;
+    let mut c = 0.0f64;
+    for x in xs {
+        let t = f + x;
+        if f.abs() >= x.abs() {
+            c += (f - t) + x;
+        } else {
+            c += (x - t) + f;
+        }
+        f = t;
+    }
+    if c != 0.0 && c.is_finite() {
+        f += c;
+    }
+    f
+}
+
+fn randbelow(rng: &mut Mt19937, n: usize) -> usize {
+    let k = usize::BITS - n.leading_zeros();
+    loop {
+        let r = (rng.next_u32() >> (32 - k)) as usize;
+        if r < n {
+            return r;
+        }
+    }
+}
+
+/// obscuro_growing._sample over positions 0..weights.len().
+fn sample(rng: &mut Mt19937, weights: &[f64]) -> Result<usize, String> {
+    let total = py_sum(weights.iter().copied());
+    if weights.is_empty() || !total.is_finite() || total <= 0.0 || weights.iter().any(|p| !p.is_finite() || *p < 0.0) {
+        return Err("Expansion sampling requires positive finite total mass".into());
+    }
+    let mut ticket = rng.next_f64() * total;
+    for (i, p) in weights.iter().enumerate() {
+        ticket -= p;
+        if ticket < 0.0 {
+            return Ok(i);
+        }
+    }
+    Ok(weights.len() - 1)
+}
+
+/// numpy's pairwise summation for a contiguous float64 reduction.
+fn np_sum(a: &[f64]) -> f64 {
+    let n = a.len();
+    if n < 8 {
+        let mut res = 0.0;
+        for x in a {
+            res += x;
+        }
+        res
+    } else if n <= 128 {
+        let mut r = [0.0f64; 8];
+        r.copy_from_slice(&a[..8]);
+        let mut i = 8;
+        while i < n - (n % 8) {
+            for j in 0..8 {
+                r[j] += a[i + j];
+            }
+            i += 8;
+        }
+        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        while i < n {
+            res += a[i];
+            i += 1;
+        }
+        res
+    } else {
+        let mut n2 = n / 2;
+        n2 -= n2 % 8;
+        np_sum(&a[..n2]) + np_sum(&a[n2..])
+    }
+}
+
+/// _ExpansionStats: C.4 expansion visits, separate from CFR bookkeeping.
+struct Stats {
+    visits: u64,
+    chosen: Vec<u64>,
+    sum: Vec<f64>,
+    sum_sq: Vec<f64>,
+}
+
+impl Stats {
+    fn new(n: usize) -> Stats {
+        Stats { visits: 0, chosen: vec![0; n], sum: vec![0.0; n], sum_sq: vec![0.0; n] }
+    }
+
+    fn variance(&self, a: usize) -> f64 {
+        let count = (self.chosen[a] + 2) as f64;
+        let mean = self.sum[a] / count;
+        ((self.sum_sq[a] + 2.0) / count - mean * mean).max(0.0)
+    }
+
+    /// choose(values, strategy, rng, exploring=True); `less(a, b)` orders labels.
+    fn choose(&mut self, values: &[f64], strategy: &[f64], rng: &mut Mt19937,
+              less: impl Fn(usize, usize) -> bool) -> Result<usize, String> {
+        let support: Vec<usize> = (0..strategy.len()).filter(|&a| strategy[a] > 0.0).collect();
+        if support.is_empty() {
+            return Err("Current strategy must have positive support".into());
+        }
+        let chosen = if rng.next_f64() < 0.5 {
+            support[randbelow(rng, support.len())]
+        } else {
+            let root = (self.visits as f64).sqrt();
+            let score = |a: usize| -(values[a] + self.variance(a) * root / (1 + self.chosen[a]) as f64);
+            let mut best = 0;
+            let mut best_score = score(0);
+            for a in 1..values.len() {
+                let s = score(a);
+                if s < best_score || (s == best_score && less(a, best)) {
+                    best = a;
+                    best_score = s;
+                }
+            }
+            best
+        };
+        let v = values[chosen];
+        self.sum[chosen] += v;
+        self.sum_sq[chosen] += v * v;
+        self.visits += 1;
+        self.chosen[chosen] += 1;
+        Ok(chosen)
+    }
+}
+
+/// _VectorRootRMs: per-J (exit, play) PRM+ for Resolve and one PRM+ over J.
+struct RootRms {
+    r: Vec<[f64; 2]>,
+    last: Vec<[f64; 2]>,
+    mm_r: Vec<f64>,
+    mm_last: Vec<f64>,
+}
+
+impl RootRms {
+    fn enter(&self) -> Vec<f64> {
+        self.r.iter().zip(&self.last).map(|(r, l)| {
+            let p0 = (r[0] + l[0]).max(0.0);
+            let p1 = (r[1] + l[1]).max(0.0);
+            let total = p0 + p1;
+            if total > 0.0 { p1 / total } else { 0.5 }
+        }).collect()
+    }
+
+    fn maxmargin(&self) -> Vec<f64> {
+        let pos: Vec<f64> = self.mm_r.iter().zip(&self.mm_last).map(|(r, l)| (r + l).max(0.0)).collect();
+        let total = np_sum(&pos);
+        if total > 0.0 {
+            pos.iter().map(|p| p / total).collect()
+        } else {
+            vec![1.0 / pos.len() as f64; pos.len()]
+        }
+    }
+
+    fn update(&mut self, margins: &[f64]) -> Result<(), String> {
+        if margins.iter().any(|m| !m.is_finite()) {
+            return Err("Finite utility per root action required".into());
+        }
+        let enter = self.enter();
+        for i in 0..margins.len() {
+            let expected = enter[i] * margins[i];
+            self.last[i] = [-expected, margins[i] - expected];
+            self.r[i] = [(self.r[i][0] + self.last[i][0]).max(0.0), (self.r[i][1] + self.last[i][1]).max(0.0)];
+        }
+        let p = self.maxmargin();
+        let mut dot = 0.0;
+        for (a, b) in p.iter().zip(margins) {
+            dot += a * b;
+        }
+        for i in 0..margins.len() {
+            self.mm_last[i] = margins[i] - dot;
+            self.mm_r[i] = (self.mm_r[i] + self.mm_last[i]).max(0.0);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine helpers (this module is a descendant of the crate root, so it can
+// read EqEngine's private state directly).
+
+impl EqEngine {
+    /// promote_node without the whole-tree consistency scan: the tree checks
+    /// action-set consistency per infoset itself before promoting.
+    fn promote_trusted(&mut self, node_id: u32, to_move_white: bool, infoset: u32, keys: Vec<u32>, child_ids: Vec<u32>) {
+        self.ensure_infoset(infoset);
+        let node = &mut self.nodes[node_id as usize];
+        node.to_move_white = to_move_white;
+        node.infoset = infoset;
+        node.child_keys = keys;
+        node.child_nodes = child_ids;
+        node.chance = None;
+    }
+
+    /// PCFR+ current strategy over keys 0..n.
+    fn strategy_n(&self, infoset: u32, n: usize) -> Vec<f64> {
+        let keys: Vec<u32> = (0..n as u32).collect();
+        match self.infosets.get(infoset as usize) {
+            Some(iset) => crate::eq_current_strategy(iset, &keys),
+            None => vec![1.0 / n as f64; n],
+        }
+    }
+
+    /// Whether action `a` has positive current probability (without allocating).
+    fn positive_action(&self, infoset: u32, n: usize, a: usize) -> bool {
+        let Some(iset) = self.infosets.get(infoset as usize) else { return true };
+        let pos = |k: u32| iset.actions.get(&k).map(|s| (s.regret + s.last_regret).max(0.0)).unwrap_or(0.0);
+        if pos(a as u32) > 0.0 {
+            return true;
+        }
+        // Uniform fallback when every positive part is zero.
+        (0..n as u32).all(|k| pos(k) <= 0.0)
+    }
+
+    fn cond_n(&self, infoset: u32, n: usize) -> Option<Vec<f64>> {
+        let iset = self.infosets.get(infoset as usize)?;
+        if !iset.cond_valid {
+            return None;
+        }
+        (0..n as u32).map(|k| iset.actions.get(&k).map(|a| a.cond_value)).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frozen PCFR+ pass with dense per-pass scratch.
+//
+// Same arithmetic, in the same order, as EqEngine::frozen_pass_trusted
+// (eq_collect_frozen + eq_apply_frozen) for trees whose decision keys are
+// 0..n and that have no explicit solve scope; per-pass hash maps are replaced
+// by vectors indexed by infoset, and each infoset's frozen strategy is
+// computed once per pass.
+
+#[derive(Default, Clone)]
+struct ActDelta {
+    last_strategy: f64,
+    cond_sum: f64,
+    last_regret: f64,
+    visit_count: u64,
+    value_sum: f64,
+    value_sq_sum: f64,
+}
+
+#[derive(Default, Clone)]
+struct Contrib {
+    stamp: u32,
+    visits: u64,
+    norm: f64,
+    leaf_sum: f64,
+    leaf_norm: f64,
+    owner: Option<bool>,
+    acts: Vec<ActDelta>,
+    strategy: Vec<f64>,
+    has_strategy: bool,
+}
+
+/// Compact copy of an engine node for passes (24 bytes instead of ~150).
+#[derive(Clone, Copy, Default)]
+struct CNode {
+    value: f64,
+    infoset: u32,
+    first: u32,
+    len: u32,
+    flags: u8,
+}
+const C_TERMINAL: u8 = 1;
+const C_CHANCE: u8 = 2;
+const C_WHITE: u8 = 4;
+
+#[derive(Default)]
+struct PassScratch {
+    epoch: u32,
+    contrib: Vec<Contrib>,
+    touched: Vec<u32>,
+    cnodes: Vec<CNode>,
+    children: Vec<u32>,
+    keys: Vec<u32>,
+    probs: Vec<f64>,
+    has_actions: Vec<bool>,
+}
+
+impl PassScratch {
+    fn compact(&mut self, node: &crate::EqNode) -> CNode {
+        let first = self.children.len() as u32;
+        self.children.extend_from_slice(&node.child_nodes);
+        match &node.chance {
+            Some(p) => {
+                self.probs.extend_from_slice(p);
+                self.keys.extend(std::iter::repeat_n(0, node.child_nodes.len()));
+            }
+            None => {
+                self.probs.extend(std::iter::repeat_n(0.0, node.child_nodes.len()));
+                self.keys.extend_from_slice(&node.child_keys);
+            }
+        }
+        let mut flags = 0;
+        if node.is_terminal { flags |= C_TERMINAL; }
+        if node.chance.is_some() { flags |= C_CHANCE; }
+        if node.to_move_white { flags |= C_WHITE; }
+        CNode {
+            value: if node.is_terminal { node.terminal_val_white } else { node.leaf_value },
+            infoset: node.infoset,
+            first,
+            len: node.child_nodes.len() as u32,
+            flags,
+        }
+    }
+
+    /// Bring the compact copy up to date: new engine nodes, then promotions.
+    fn sync(&mut self, eng: &EqEngine, dirty: &mut Vec<u32>) {
+        let before = self.cnodes.len();
+        if before > eng.nodes.len() {
+            // A different engine (tests re-attach): rebuild.
+            self.cnodes.clear();
+            self.children.clear();
+            self.keys.clear();
+            self.probs.clear();
+            dirty.clear();
+            return self.sync(eng, dirty);
+        }
+        for id in before..eng.nodes.len() {
+            let c = self.compact(&eng.nodes[id]);
+            self.cnodes.push(c);
+        }
+        for id in dirty.drain(..) {
+            if (id as usize) < before {
+                let c = self.compact(&eng.nodes[id as usize]);
+                self.cnodes[id as usize] = c;
+            }
+        }
+    }
+
+    fn begin(&mut self, isets: usize) {
+        if self.contrib.len() < isets {
+            self.contrib.resize_with(isets, Contrib::default);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for c in self.contrib.iter_mut() {
+                c.stamp = 0;
+            }
+            self.epoch = 1;
+        }
+        self.touched.clear();
+    }
+
+    fn touch(&mut self, iset: usize) -> &mut Contrib {
+        let epoch = self.epoch;
+        let c = &mut self.contrib[iset];
+        if c.stamp != epoch {
+            c.stamp = epoch;
+            c.visits = 0;
+            c.norm = 0.0;
+            c.leaf_sum = 0.0;
+            c.leaf_norm = 0.0;
+            c.owner = None;
+            c.acts.clear();
+            c.has_strategy = false;
+            self.touched.push(iset as u32);
+        }
+        &mut self.contrib[iset]
+    }
+
+    fn collect(&mut self, eng: &EqEngine, id: u32, tw: bool, pw: bool, cf: f64) -> f64 {
+        if cf == 0.0 {
+            return 0.0;
+        }
+        let node = self.cnodes[id as usize];
+        if node.flags & C_TERMINAL != 0 {
+            return if tw { node.value } else { -node.value };
+        }
+        let to_move_white = node.flags & C_WHITE != 0;
+        if node.len == 0 {
+            let value = if tw == pw { node.value } else { -node.value };
+            if node.flags & C_CHANCE == 0 && to_move_white == tw
+                && self.has_actions.get(node.infoset as usize).copied().unwrap_or(false) {
+                let c = self.touch(node.infoset as usize);
+                c.leaf_sum += cf * value;
+                c.leaf_norm += cf;
+            }
+            return value;
+        }
+        let (first, n) = (node.first as usize, node.len as usize);
+        if node.flags & C_CHANCE != 0 {
+            let mut parts = Vec::with_capacity(n);
+            for i in 0..n {
+                let (child, p) = (self.children[first + i], self.probs[first + i]);
+                parts.push(p * self.collect(eng, child, tw, pw, cf * p));
+            }
+            return parts.into_iter().sum();
+        }
+        let iset = node.infoset as usize;
+        let strategy = {
+            let keys = &self.keys[first..first + n];
+            let c = &mut self.contrib[iset];
+            let fresh = c.stamp != self.epoch;
+            if fresh || !c.has_strategy {
+                let st = crate::eq_current_strategy(&eng.infosets[iset], keys);
+                let c = self.touch(iset);
+                c.strategy = st;
+                c.has_strategy = true;
+            }
+            self.contrib[iset].strategy.clone()
+        };
+        let own = to_move_white == tw;
+        let mut values = Vec::with_capacity(n);
+        for i in 0..n {
+            let child = self.children[first + i];
+            values.push(self.collect(eng, child, tw, pw, if own { cf } else { cf * strategy[i] }));
+        }
+        let value: f64 = strategy.iter().zip(&values).map(|(p, v)| p * v).sum();
+        let need = self.keys[first..first + n].iter().map(|&k| k as usize + 1).max().unwrap_or(0).max(n);
+        let epoch = self.epoch;
+        let _ = epoch;
+        self.touch(iset);
+        let (contrib, keys) = (&mut self.contrib, &self.keys);
+        let c = &mut contrib[iset];
+        c.visits += 1;
+        c.owner = Some(to_move_white);
+        if own {
+            c.norm += cf;
+        }
+        if c.acts.len() < need {
+            c.acts.resize(need, ActDelta::default());
+        }
+        for i in 0..n {
+            let stats = &mut c.acts[keys[first + i] as usize];
+            stats.last_strategy = strategy[i];
+            if own {
+                stats.cond_sum += cf * values[i];
+                stats.last_regret += cf * (values[i] - value);
+                stats.visit_count += 1;
+                stats.value_sum += values[i];
+                stats.value_sq_sum += values[i] * values[i];
+            }
+        }
+        value
+    }
+
+    fn apply(&mut self, eng: &mut EqEngine, update_white: bool) {
+        for &iset in &self.touched {
+            let c = &self.contrib[iset as usize];
+            let im = &mut eng.infosets[iset as usize];
+            im.visits += c.visits;
+            let norm = c.norm + c.leaf_norm;
+            let owner_ok = match c.owner {
+                Some(o) => o == update_white,
+                None => im.owner_white == Some(update_white) || c.norm == 0.0,
+            };
+            if norm > 0.0 && owner_ok {
+                for (key, stats) in im.actions.iter_mut() {
+                    let own = c.acts.get(*key as usize).map_or(0.0, |d| d.cond_sum);
+                    stats.cond_value = (own + c.leaf_sum) / norm;
+                }
+                im.cond_valid = true;
+            }
+            for (key, delta) in c.acts.iter().enumerate() {
+                let stats = im.actions.entry(key as u32).or_default();
+                stats.last_strategy = delta.last_strategy;
+                if c.owner == Some(update_white) {
+                    im.seeded = true;
+                    im.owner_white = Some(update_white);
+                    stats.regret = (stats.regret + delta.last_regret).max(0.0);
+                    stats.last_regret = delta.last_regret;
+                    stats.visit_count += delta.visit_count;
+                    stats.value_sum += delta.value_sum;
+                    stats.value_sq_sum += delta.value_sq_sum;
+                }
+            }
+        }
+    }
+
+    /// EqEngine::frozen_pass_trusted equivalent (see above).
+    fn pass(&mut self, eng: &mut EqEngine, dirty: &mut Vec<u32>, roots: &[u32], pw: bool, tw: bool, weights: &[f64]) -> PyResult<Vec<f64>> {
+        self.sync(eng, dirty);
+        if roots.len() != weights.len() || roots.is_empty()
+            || weights.iter().any(|w| !w.is_finite() || *w < 0.0)
+            || roots.iter().any(|&r| r as usize >= eng.nodes.len()) {
+            return Err(PyValueError::new_err("Nonempty roots require matching finite nonnegative weights"));
+        }
+        self.begin(eng.infosets.len());
+        self.has_actions.clear();
+        self.has_actions.extend(eng.infosets.iter().map(|i| !i.actions.is_empty()));
+        let mut values = vec![0.0; roots.len()];
+        let mut order: Vec<usize> = (0..roots.len()).collect();
+        order.sort_by_key(|&i| roots[i]);
+        for i in order {
+            values[i] = if weights[i] == 0.0 {
+                let value = crate::eq_eval(&eng.nodes, &eng.infosets, None, roots[i], pw);
+                if tw == pw { value } else { -value }
+            } else {
+                self.collect(eng, roots[i], tw, pw, weights[i])
+            };
+        }
+        self.apply(eng, tw);
+        Ok(values)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tree state.
+
+struct TNode {
+    native: u32,
+    parent: u32,
+    /// Position among the parent's children (action index for decisions).
+    slot: u32,
+    role: u8,
+    /// Boundary actor for leaves; 0/1 for us/opponent decisions.
+    actor: u8,
+    /// Engine infoset of the actor (leaves: their boundary actor's infoset).
+    iset: u32,
+    children: Vec<u32>,
+    probs: Vec<f64>,
+    payload: Option<Arc<Payload>>,
+    /// Both players' infoset strings (ids into TreeState::info_strs).
+    info: [u32; 2],
+}
+
+struct Group {
+    key: String,
+    chance: Vec<(u32, f64)>,
+    alternate: f64,
+    alpha: f64,
+}
+
+#[derive(Default)]
+struct Status {
+    publications: u64,
+    attempts: u64,
+    duplicates: u64,
+    select_none: u64,
+    cond_missing: u64,
+    evaluations: u64,
+    errors: Vec<String>,
+    node_limit: bool,
+    late_publications: u64,
+    deadline_overrun_seconds: f64,
+    max_inflight: usize,
+    expand_seconds: f64,
+    publish_seconds: f64,
+    select_seconds: f64,
+    step_seconds: f64,
+}
+
+#[derive(Default)]
+struct Retained {
+    current: Vec<u32>,
+    active: Vec<u32>,
+    /// (opponent infoset, [(history, chance, us, opponent reach)], cfv,
+    ///  gift path [(infoset, action, cfv, action cfv)])
+    groups: Vec<(String, Vec<(u32, f64, f64, f64)>, f64, Vec<(String, String, f64, f64)>)>,
+    entries: Vec<usize>,
+}
+
+struct TreeState {
+    nodes: Vec<TNode>,
+    is_new: Vec<bool>,
+    /// New nodes grouped by parent (NONE = frontier roots).
+    new_groups: FxHashMap<u32, Vec<u32>>,
+    intern: FxHashMap<(u8, String), u32>,
+    next_iset: u32,
+    added_infosets: Vec<(u8, String, u32)>,
+    labels: FxHashMap<u32, Vec<String>>,
+    frontier: Vec<u32>,
+    roots: Vec<u32>,
+    plain: bool,
+    plain_weights: Vec<f64>,
+    groups: Vec<Group>,
+    rms: RootRms,
+    root_stats: Stats,
+    stats: FxHashMap<u32, Stats>,
+    last_margins: Vec<f64>,
+    last_values: Vec<f64>,
+    iteration: u64,
+    revision: u64,
+    perspective: bool,
+    max_nodes: usize,
+    rng: Mt19937,
+    /// (parent tree index, first child tree index, first native child id, children)
+    log: Vec<(u32, u32, u32, Vec<ChildOut>)>,
+    log_cursor: usize,
+    info_strs: Vec<String>,
+    info_ids: FxHashMap<String, u32>,
+    timed: Vec<(f64, Vec<u32>)>,
+    status: Status,
+    scratch: PassScratch,
+    fast_pass: bool,
+    /// Engine nodes promoted since the last fast pass.
+    dirty: Vec<u32>,
+}
+
+enum Published {
+    Done,
+    Duplicate,
+    NodeLimit,
+}
+
+impl TreeState {
+    fn intern(&mut self, player: u8, info: &str) -> u32 {
+        if let Some(&i) = self.intern.get(&(player, info.to_string())) {
+            return i;
+        }
+        let i = self.next_iset;
+        self.next_iset += 1;
+        self.intern.insert((player, info.to_string()), i);
+        self.added_infosets.push((player, info.to_string(), i));
+        i
+    }
+
+    fn info_id(&mut self, s: &str) -> u32 {
+        if let Some(&i) = self.info_ids.get(s) {
+            return i;
+        }
+        let i = self.info_strs.len() as u32;
+        self.info_strs.push(s.to_string());
+        self.info_ids.insert(s.to_string(), i);
+        i
+    }
+
+    fn add_new(&mut self, h: u32) {
+        if !self.is_new[h as usize] {
+            self.is_new[h as usize] = true;
+            self.new_groups.entry(self.nodes[h as usize].parent).or_default().push(h);
+        }
+    }
+
+    fn root_weights(&self) -> Vec<f64> {
+        if self.plain {
+            return self.plain_weights.clone();
+        }
+        let enter = self.rms.enter();
+        let mm = self.rms.maxmargin();
+        let pmax = enter.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        (0..enter.len()).map(|i| pmax * self.groups[i].alpha * enter[i] + (1.0 - pmax) * mm[i]).collect()
+    }
+
+    /// Figure 11 line 2 (NativeGrowingSearch._mark_seen).
+    fn mark_seen(&mut self, eng: &EqEngine, player: u8, weights: &[f64]) {
+        if self.new_groups.is_empty() {
+            return;
+        }
+        let mut start: FxHashMap<u32, f64> = FxHashMap::default();
+        if self.plain {
+            for (h, w) in self.frontier.iter().zip(weights) {
+                start.insert(*h, *w);
+            }
+        } else {
+            for (g, w) in self.groups.iter().zip(weights) {
+                for (h, p) in &g.chance {
+                    start.insert(*h, p * w);
+                }
+            }
+        }
+        let nodes = &self.nodes;
+        let mut reached: FxHashMap<u32, bool> = FxHashMap::default();
+        // ok(h): every edge from the frontier root to h is passable.
+        let ok = |h0: u32, reached: &mut FxHashMap<u32, bool>| -> bool {
+            let mut path = Vec::new();
+            let mut h = h0;
+            let result;
+            loop {
+                if let Some(&r) = reached.get(&h) {
+                    result = r;
+                    break;
+                }
+                let n = &nodes[h as usize];
+                if n.parent == NONE {
+                    result = start.get(&h).copied().unwrap_or(0.0) > 0.0;
+                    reached.insert(h, result);
+                    break;
+                }
+                let parent = &nodes[n.parent as usize];
+                let edge_ok = if parent.role == CHANCE {
+                    parent.probs[n.slot as usize] > 0.0
+                } else {
+                    parent.actor == player
+                        || eng.positive_action(parent.iset, parent.children.len(), n.slot as usize)
+                };
+                if !edge_ok {
+                    result = false;
+                    reached.insert(h, false);
+                    break;
+                }
+                path.push(h);
+                h = n.parent;
+            }
+            for p in path {
+                reached.insert(p, result);
+            }
+            result
+        };
+        let mut groups = std::mem::take(&mut self.new_groups);
+        let mut seen: Vec<u32> = Vec::new();
+        for (&parent, kids) in groups.iter() {
+            if parent == NONE {
+                seen.extend(kids.iter().filter(|h| start.get(h).copied().unwrap_or(0.0) > 0.0));
+                continue;
+            }
+            if !ok(parent, &mut reached) {
+                continue;
+            }
+            let n = &nodes[parent as usize];
+            if n.role == CHANCE {
+                seen.extend(kids.iter().filter(|&&h| n.probs[nodes[h as usize].slot as usize] > 0.0));
+            } else if n.actor == player {
+                seen.extend(kids.iter().copied());
+            } else {
+                let sigma = eng.strategy_n(n.iset, n.children.len());
+                seen.extend(kids.iter().filter(|&&h| sigma[nodes[h as usize].slot as usize] > 0.0));
+            }
+        }
+        for h in &seen {
+            self.is_new[*h as usize] = false;
+        }
+        groups.retain(|_, kids| {
+            kids.retain(|h| self.is_new[*h as usize]);
+            !kids.is_empty()
+        });
+        self.new_groups = groups;
+    }
+
+    /// One Figure 10 solver iteration (NativeGrowingSearch.step(receipt=False)).
+    fn step(&mut self, eng: &mut EqEngine) -> PyResult<()> {
+        let weights = self.root_weights();
+        let ones = vec![1.0; self.roots.len()];
+        let mut values = Vec::new();
+        for player in 0..2u8 {
+            let pw = if player == 0 || self.plain { &weights } else { &ones };
+            self.mark_seen(eng, player, pw);
+            let checked = self.iteration % 64 == 0;
+            values = if checked {
+                eng.frozen_pass_inner(self.roots.clone(), true, player == 0, pw.clone())?
+            } else if self.fast_pass && eng.kluss_keep.is_none() {
+                self.scratch.pass(eng, &mut self.dirty, &self.roots, true, player == 0, pw)?
+            } else {
+                eng.frozen_pass_trusted(self.roots.clone(), true, player == 0, pw.clone())?
+            };
+        }
+        if !self.plain {
+            let margins: Vec<f64> = values.iter().zip(&self.groups).map(|(v, g)| v + g.alternate).collect();
+            self.rms.update(&margins).map_err(PyValueError::new_err)?;
+            self.last_margins = margins;
+        }
+        self.iteration += 1;
+        self.last_values = values;
+        Ok(())
+    }
+
+    /// C.4 selection (NativeGrowingSearch.select_history with the native
+    /// conditional values). Returns None for a terminal/New/unvalued path.
+    fn select(&mut self, eng: &EqEngine, player: u8) -> Result<Option<u32>, String> {
+        let mut h = if self.plain {
+            let w = self.plain_weights.clone();
+            self.frontier[sample(&mut self.rng, &w)?]
+        } else {
+            let weights = self.root_weights();
+            let g = if player == 1 {
+                let groups = &self.groups;
+                self.root_stats.choose(&self.last_margins, &weights, &mut self.rng,
+                                       |a, b| groups[a].key < groups[b].key)?
+            } else {
+                sample(&mut self.rng, &weights)?
+            };
+            let probs: Vec<f64> = self.groups[g].chance.iter().map(|(_, p)| *p).collect();
+            let i = sample(&mut self.rng, &probs)?;
+            self.groups[g].chance[i].0
+        };
+        loop {
+            let n = &self.nodes[h as usize];
+            if n.role == TERMINAL || self.is_new[h as usize] {
+                return Ok(None);
+            }
+            if n.role == LEAF {
+                return Ok(Some(h));
+            }
+            if n.role == CHANCE {
+                let probs = n.probs.clone();
+                let i = sample(&mut self.rng, &probs)?;
+                h = self.nodes[h as usize].children[i];
+                continue;
+            }
+            let (iset, count, actor) = (n.iset, n.children.len(), n.actor);
+            let strategy = eng.strategy_n(iset, count);
+            let a = if actor == player {
+                let Some(cond) = eng.cond_n(iset, count) else {
+                    // Not traversed by its owner with positive reach in a pass
+                    // yet. The Python search falls back to an exact float
+                    // recomputation here; the native search skips this pick.
+                    self.status.cond_missing += 1;
+                    return Ok(None);
+                };
+                let stats = self.stats.entry(iset).or_insert_with(|| Stats::new(count));
+                stats.choose(&cond, &strategy, &mut self.rng, |a, b| a < b)?
+            } else {
+                sample(&mut self.rng, &strategy)?
+            };
+            h = self.nodes[h as usize].children[a];
+        }
+    }
+
+    /// NativeGrowingSearch.publish_expansion (non-strict).
+    fn publish(&mut self, eng: &mut EqEngine, h: u32, kids: Vec<ChildOut>) -> Result<Published, String> {
+        self.publish_as(eng, h, kids, false)
+    }
+
+    fn publish_as(&mut self, eng: &mut EqEngine, h: u32, kids: Vec<ChildOut>, initial: bool) -> Result<Published, String> {
+        if self.nodes[h as usize].role != LEAF {
+            return Ok(Published::Duplicate);
+        }
+        if self.is_new[h as usize] && !initial {
+            return Err("Solver must first visit a newly added boundary".into());
+        }
+        if self.nodes.len() + kids.len() > self.max_nodes {
+            return Ok(Published::NodeLimit);
+        }
+        let actor = self.nodes[h as usize].actor;
+        let key_iset = self.nodes[h as usize].iset;
+        let labels: Vec<String> = kids.iter().map(|c| c.action.clone()).collect();
+        if let Some(existing) = self.labels.get(&key_iset) {
+            if *existing != labels {
+                return Err("Canonical infoset has inconsistent action identities".into());
+            }
+        }
+        let first_native = eng.nodes.len() as u32;
+        let mut native_children = Vec::with_capacity(kids.len());
+        let mut child_isets = Vec::with_capacity(kids.len());
+        for c in &kids {
+            let id = if c.terminal {
+                child_isets.push(0);
+                eng.add_node(true, true, c.value, c.value, 0)
+            } else {
+                let iset = self.intern(c.actor, &c.info[c.actor as usize]);
+                child_isets.push(iset);
+                eng.add_node(c.actor == 0, false, c.value, c.value, iset)
+            };
+            native_children.push(id);
+        }
+        let is_new_key = !self.labels.contains_key(&key_iset);
+        // Python interns the parent key after its children; it already exists
+        // (the leaf was registered with it), so this only asserts identity.
+        eng.promote_trusted(self.nodes[h as usize].native, actor == 0, key_iset,
+                            (0..kids.len() as u32).collect(), native_children.clone());
+        self.dirty.push(self.nodes[h as usize].native);
+        self.labels.insert(key_iset, labels);
+        if is_new_key {
+            let sign = if actor == 0 { 1.0 } else { -1.0 };
+            let mut best = 0;
+            for i in 1..kids.len() {
+                let (a, b) = (-sign * kids[i].value, -sign * kids[best].value);
+                if a < b || (a == b && kids[i].action < kids[best].action) {
+                    best = i;
+                }
+            }
+            for i in 0..kids.len() {
+                eng.seed_regret(key_iset, i as u32, if i == best { 1.0 } else { 0.0 });
+            }
+        }
+        let mut ids = Vec::with_capacity(kids.len());
+        let first_child = self.nodes.len() as u32;
+        for (i, c) in kids.iter().enumerate() {
+            let idx = self.nodes.len() as u32;
+            let info = [self.info_id(&c.info[0]), self.info_id(&c.info[1])];
+            self.nodes.push(TNode {
+                native: native_children[i],
+                parent: h,
+                slot: i as u32,
+                role: if c.terminal { TERMINAL } else { LEAF },
+                actor: if c.terminal { 0 } else { c.actor },
+                iset: child_isets[i],
+                children: Vec::new(),
+                probs: Vec::new(),
+                payload: c.payload.clone(),
+                info,
+            });
+            self.is_new.push(false);
+            self.add_new(idx);
+            ids.push(idx);
+        }
+        let parent = &mut self.nodes[h as usize];
+        parent.role = if actor == 0 { US } else { OPP };
+        parent.children = ids;
+        self.revision += 1;
+        // Payloads are not needed in the log (Python rebuilds records).
+        let kids = kids.into_iter().map(|mut c| { c.payload = None; c }).collect();
+        self.log.push((h, first_child, first_native, kids));
+        Ok(Published::Done)
+    }
+
+    /// Expected utility (our perspective) of every frontier root under the
+    /// current profile; leaves contribute their stored evaluator value.
+    fn frontier_values(&self, eng: &EqEngine) -> Vec<f64> {
+        let mut value = vec![f64::NAN; self.nodes.len()];
+        let mut out = Vec::with_capacity(self.frontier.len());
+        for &root in &self.frontier {
+            let mut stack = vec![(root, false)];
+            while let Some((h, done)) = stack.pop() {
+                let n = &self.nodes[h as usize];
+                if n.role == LEAF || n.role == TERMINAL {
+                    value[h as usize] = eng.nodes[n.native as usize].leaf_value;
+                    continue;
+                }
+                if !done {
+                    stack.push((h, true));
+                    for &c in &n.children {
+                        stack.push((c, false));
+                    }
+                    continue;
+                }
+                let weights = if n.role == CHANCE { n.probs.clone() } else { eng.strategy_n(n.iset, n.children.len()) };
+                let mut v = 0.0;
+                for (w, &c) in weights.iter().zip(&n.children) {
+                    v += w * value[c as usize];
+                }
+                value[h as usize] = v;
+            }
+            out.push(value[root as usize]);
+        }
+        out
+    }
+
+    /// Carryover (IncrementalChessSession._retain + partial_retained_root_groups)
+    /// on this searched tree under its final profile and root reach.
+    fn retain(&self, eng: &EqEngine, our_info: &str, k: usize) -> Result<Retained, String> {
+        let n = self.nodes.len();
+        // Root reach (chance, us, opponent): the post-iterate blended weights
+        // (gadget) or the uniform initial-game prior split by opponent infoset.
+        let mut reach = vec![(0.0f64, 0.0f64, 0.0f64); n];
+        let mut stack: Vec<u32> = Vec::new();
+        if self.plain {
+            let mut by_j: FxHashMap<u32, f64> = FxHashMap::default();
+            for (h, w) in self.frontier.iter().zip(&self.plain_weights) {
+                *by_j.entry(self.nodes[*h as usize].info[1]).or_default() += w;
+            }
+            for (h, w) in self.frontier.iter().zip(&self.plain_weights) {
+                let j = by_j[&self.nodes[*h as usize].info[1]];
+                reach[*h as usize] = (w / j, 1.0, j);
+                stack.push(*h);
+            }
+        } else {
+            let q = self.root_weights();
+            for (g, w) in self.groups.iter().zip(&q) {
+                for (h, p) in &g.chance {
+                    reach[*h as usize] = (*p, 1.0, *w);
+                    stack.push(*h);
+                }
+            }
+        }
+        let roots = stack.clone();
+        while let Some(h) = stack.pop() {
+            let node = &self.nodes[h as usize];
+            let (c, u, o) = reach[h as usize];
+            match node.role {
+                CHANCE => for (p, &ch) in node.probs.iter().zip(&node.children) {
+                    reach[ch as usize] = (c * p, u, o);
+                    stack.push(ch);
+                },
+                US | OPP => {
+                    let sigma = eng.strategy_n(node.iset, node.children.len());
+                    for (p, &ch) in sigma.iter().zip(&node.children) {
+                        reach[ch as usize] = if node.role == US { (c, u * p, o) } else { (c, u, o * p) };
+                        stack.push(ch);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Values under the final profile.
+        let mut value = vec![0.0f64; n];
+        for &root in &roots {
+            let mut st = vec![(root, false)];
+            while let Some((h, done)) = st.pop() {
+                let node = &self.nodes[h as usize];
+                if node.children.is_empty() {
+                    value[h as usize] = eng.nodes[node.native as usize].leaf_value;
+                    continue;
+                }
+                if !done {
+                    st.push((h, true));
+                    st.extend(node.children.iter().map(|&c| (c, false)));
+                    continue;
+                }
+                let w = if node.role == CHANCE { node.probs.clone() } else { eng.strategy_n(node.iset, node.children.len()) };
+                value[h as usize] = w.iter().zip(&node.children).map(|(p, &c)| p * value[c as usize]).sum();
+            }
+        }
+        let mut out = Retained::default();
+        let Some(&our) = self.info_ids.get(our_info) else { return Ok(out) };
+        let current: Vec<u32> = (0..n as u32).filter(|&h| {
+            let node = &self.nodes[h as usize];
+            node.info[0] == our && (node.role == US || (node.role == LEAF && node.actor == 0))
+        }).collect();
+        if current.is_empty() {
+            return Ok(out);
+        }
+        // I^k: histories at infoset-graph distance < k.
+        let mut known = vec![false; n];
+        for &h in &current {
+            known[h as usize] = true;
+        }
+        for _ in 1..k {
+            let mut parts: [std::collections::HashSet<u32>; 2] = Default::default();
+            for h in 0..n {
+                if known[h] {
+                    parts[0].insert(self.nodes[h].info[0]);
+                    parts[1].insert(self.nodes[h].info[1]);
+                }
+            }
+            let mut changed = false;
+            for h in 0..n {
+                if !known[h] && (parts[0].contains(&self.nodes[h].info[0]) || parts[1].contains(&self.nodes[h].info[1])) {
+                    known[h] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut active = vec![false; n];
+        let mut st: Vec<u32> = (0..n as u32).filter(|&h| known[h as usize]).collect();
+        while let Some(h) = st.pop() {
+            if !active[h as usize] {
+                active[h as usize] = true;
+                st.extend(self.nodes[h as usize].children.iter().copied());
+            }
+        }
+        let frontier: Vec<u32> = (0..n as u32).filter(|&h| {
+            let p = self.nodes[h as usize].parent;
+            active[h as usize] && (p == NONE || !active[p as usize])
+        }).collect();
+        // Opponent infoset members over the whole old tree.
+        let mut members: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for h in 0..n as u32 {
+            members.entry(self.nodes[h as usize].info[1]).or_default().push(h);
+        }
+        let mut grouped: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for &h in &frontier {
+            grouped.entry(self.nodes[h as usize].info[1]).or_default().push(h);
+        }
+        let cfv_of = |j: u32| -> (f64, Vec<f64>) {
+            let hs = &members[&j];
+            let w = |h: u32| { let r = reach[h as usize]; r.0 * r.1 };
+            let cfv: f64 = hs.iter().map(|&h| w(h) * value[h as usize]).sum();
+            let expanded = hs.iter().find(|&&h| self.nodes[h as usize].role == OPP);
+            let actions = match expanded {
+                None => Vec::new(),
+                Some(&e) => (0..self.nodes[e as usize].children.len()).map(|a| hs.iter().map(|&h| {
+                    let node = &self.nodes[h as usize];
+                    w(h) * if node.role == OPP { value[node.children[a] as usize] } else { value[h as usize] }
+                }).sum()).collect(),
+            };
+            (cfv, actions)
+        };
+        for (j, hs) in grouped {
+            let mut all = members[&j].clone();
+            let mut mine = hs.clone();
+            all.sort_unstable();
+            mine.sort_unstable();
+            if all != mine {
+                return Err("incomplete: Retained roots must include the complete old opponent infoset".into());
+            }
+            let path_of = |mut h: u32| -> Vec<(u32, usize)> {
+                let mut path = Vec::new();
+                while self.nodes[h as usize].parent != NONE {
+                    let parent = self.nodes[h as usize].parent;
+                    if self.nodes[parent as usize].role == OPP {
+                        path.push((self.nodes[parent as usize].info[1], self.nodes[h as usize].slot as usize));
+                    }
+                    h = parent;
+                }
+                path.reverse();
+                path
+            };
+            let path = path_of(hs[0]);
+            if hs.iter().any(|&h| path_of(h) != path) {
+                return Err("incomplete: Opponent root group needs one remembered ancestor sequence".into());
+            }
+            let (cfv, _) = cfv_of(j);
+            let mut terms = Vec::new();
+            for (info, slot) in path {
+                let (c, actions) = cfv_of(info);
+                let opp = members[&info].iter().find(|&&h| self.nodes[h as usize].role == OPP).copied().unwrap();
+                let label = self.labels.get(&self.nodes[opp as usize].iset)
+                    .and_then(|l| l.get(slot)).cloned().unwrap_or_default();
+                // Conditional (per-unit-reach) values at J', the same scale as
+                // the conditional alternate at J: an unnormalized CFV gift is
+                // shrunk by the old root weight times our reach and would
+                // barely lower the alternate.
+                let nj: f64 = members[&info].iter().map(|&h| { let r = reach[h as usize]; r.0 * r.1 }).sum();
+                let (c, a) = if nj > 0.0 { (c / nj, actions[slot] / nj) } else { (0.0, 0.0) };
+                terms.push((self.info_strs[info as usize].clone(), label, c, a));
+            }
+            let rows = hs.iter().map(|&h| { let r = reach[h as usize]; (h, r.0, r.1, r.2) }).collect();
+            out.groups.push((self.info_strs[j as usize].clone(), rows, cfv, terms));
+        }
+        // Publications on the paths to, and inside, the retained subtree.
+        let mut needed = active.clone();
+        for h in 0..n {
+            if active[h] {
+                let mut p = self.nodes[h].parent;
+                while p != NONE && !needed[p as usize] {
+                    needed[p as usize] = true;
+                    p = self.nodes[p as usize].parent;
+                }
+            }
+        }
+        out.entries = self.log.iter().enumerate().filter(|(_, e)| needed[e.0 as usize]).map(|(i, _)| i).collect();
+        out.current = current;
+        out.active = (0..n as u32).filter(|&h| active[h as usize]).collect();
+        Ok(out)
+    }
+
+    fn blank(perspective: bool, max_nodes: usize, rng: Mt19937) -> TreeState {
+        TreeState {
+            nodes: Vec::new(), is_new: Vec::new(), new_groups: FxHashMap::default(),
+            intern: FxHashMap::default(), next_iset: 0, added_infosets: Vec::new(),
+            labels: FxHashMap::default(), frontier: Vec::new(), roots: Vec::new(), plain: false,
+            plain_weights: Vec::new(), groups: Vec::new(),
+            rms: RootRms { r: Vec::new(), last: Vec::new(), mm_r: Vec::new(), mm_last: Vec::new() },
+            root_stats: Stats::new(0), stats: FxHashMap::default(), last_margins: Vec::new(),
+            last_values: Vec::new(), iteration: 0, revision: 0, perspective, max_nodes, rng,
+            log: Vec::new(), log_cursor: 0, info_strs: Vec::new(), info_ids: FxHashMap::default(),
+            timed: Vec::new(), status: Status::default(), scratch: PassScratch::default(), fast_pass: true, dirty: Vec::new(),
+        }
+    }
+
+    fn record_of(&self, h: u32) -> Option<(String, Vec<(String, bool, u64, Option<u8>)>)> {
+        let p = self.nodes[h as usize].payload.as_ref()?;
+        let mut keys = Vec::new();
+        let mut cur = p.chain.as_ref();
+        while let Some(c) = cur {
+            keys.push((c.key.placement.clone(), c.key.turn, c.key.rights, c.key.ep));
+            cur = c.prev.as_ref();
+        }
+        keys.reverse();
+        Some((p.fen.clone(), keys))
+    }
+
+    /// Copy old subtree `h` (NativeGrowingSearch._compile semantics) into self.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_from(&mut self, old: &TreeState, oe: &EqEngine, ne: &mut EqEngine, h: u32, parent: u32,
+                 slot: u32, seeded: &mut std::collections::HashSet<u32>) -> PyResult<(u32, u32)> {
+        let on = &old.nodes[h as usize];
+        let info = [self.info_id(&old.info_strs[on.info[0] as usize]), self.info_id(&old.info_strs[on.info[1] as usize])];
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(TNode { native: 0, parent, slot, role: on.role, actor: on.actor, iset: 0,
+                                children: Vec::new(), probs: on.probs.clone(), payload: on.payload.clone(), info });
+        self.is_new.push(false);
+        let v = oe.nodes[on.native as usize].leaf_value;
+        let (native, iset) = match on.role {
+            TERMINAL => (ne.add_node(true, true, v, v, 0), 0),
+            LEAF => {
+                let iset = self.intern(on.actor, &old.info_strs[on.info[on.actor as usize] as usize]);
+                (ne.add_node(on.actor == 0, false, v, 0.0, iset), iset)
+            }
+            US | OPP => {
+                let iset = self.intern(on.actor, &old.info_strs[on.info[on.actor as usize] as usize]);
+                let native = ne.add_node(on.actor == 0, false, 0.0, 0.0, iset);
+                let mut kids = Vec::new();
+                let mut natives = Vec::new();
+                for (i, &c) in on.children.iter().enumerate() {
+                    let (ci, cn) = self.copy_from(old, oe, ne, c, idx, i as u32, seeded)?;
+                    kids.push(ci);
+                    natives.push(cn);
+                }
+                ne.link_children(native, (0..kids.len() as u32).collect(), natives)?;
+                if let Some(l) = old.labels.get(&on.iset) {
+                    if let Some(existing) = self.labels.get(&iset) {
+                        if existing != l {
+                            return Err(PyValueError::new_err("retained infoset has inconsistent actions"));
+                        }
+                    }
+                    self.labels.insert(iset, l.clone());
+                }
+                if seeded.insert(iset) {
+                    // Warm start from the old profile (NativeGrowingSearch seeds
+                    // retained infosets from the previous policy).
+                    for (i, p) in oe.strategy_n(on.iset, kids.len()).into_iter().enumerate() {
+                        ne.seed_regret(iset, i as u32, p);
+                    }
+                }
+                self.nodes[idx as usize].children = kids;
+                (native, iset)
+            }
+            _ => {
+                let mut kids = Vec::new();
+                let mut natives = Vec::new();
+                for (i, &c) in on.children.iter().enumerate() {
+                    let (ci, cn) = self.copy_from(old, oe, ne, c, idx, i as u32, seeded)?;
+                    kids.push(ci);
+                    natives.push(cn);
+                }
+                let native = ne.add_chance_node(on.probs.clone(), natives)?;
+                self.nodes[idx as usize].children = kids;
+                (native, 0)
+            }
+        };
+        let node = &mut self.nodes[idx as usize];
+        node.native = native;
+        node.iset = iset;
+        Ok((idx, native))
+    }
+
+    fn record_timed(&mut self, eng: &EqEngine, root: Option<(u32, usize)>, elapsed: f64) {
+        if let Some((iset, n)) = root {
+            let s = eng.strategy_n(iset, n);
+            let support: Vec<u32> = (0..n as u32).filter(|&a| s[a as usize] > 0.0).collect();
+            self.timed.push((elapsed, support));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Threaded search loop.
+
+struct Task {
+    h: u32,
+    payload: Arc<Payload>,
+}
+
+type TaskResult = (u32, Result<Vec<ChildOut>, String>, f64);
+
+fn expander_loop(rx: Arc<Mutex<Receiver<Task>>>, tx: Sender<TaskResult>, stop: Arc<AtomicBool>,
+                 mut eval: SfEval, perspective: bool) -> SfEval {
+    while !stop.load(Ordering::Acquire) {
+        let task = {
+            let r = rx.lock().unwrap();
+            r.recv_timeout(Duration::from_millis(5))
+        };
+        match task {
+            Ok(t) => {
+                let t0 = Instant::now();
+                let res = expand(&t.payload, perspective, &mut eval);
+                if tx.send((t.h, res, t0.elapsed().as_secs_f64())).is_err() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    eval
+}
+
+struct SearchParams {
+    elapsed0: f64,
+    expand_until: f64,
+    deadline: f64,
+    budget: f64,
+    max_iterations: u64,
+    max_attempts: u64,
+    root: Option<(u32, usize)>,
+    target: usize,
+}
+
+struct Loop<'a> {
+    st: &'a mut TreeState,
+    eng: &'a mut EqEngine,
+    p: &'a SearchParams,
+    t0: Instant,
+    tasks: Option<Sender<Task>>,
+    results: Receiver<TaskResult>,
+    stop: Arc<AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<SfEval>>,
+    evals: Vec<SfEval>,
+    inflight: HashSet<u32>,
+    pending: Vec<u32>,
+    player: u8,
+    ema_expand: f64,
+    last_step: f64,
+}
+
+impl Loop<'_> {
+    fn elapsed(&self) -> f64 {
+        self.p.elapsed0 + self.t0.elapsed().as_secs_f64()
+    }
+
+    fn publish_result(&mut self, (h, res, secs): TaskResult) {
+        self.inflight.remove(&h);
+        let kids = match res {
+            Ok(k) => k,
+            Err(e) => {
+                self.st.status.errors.push(e);
+                self.stop.store(true, Ordering::Release);
+                return;
+            }
+        };
+        self.st.status.evaluations += 1;
+        self.st.status.expand_seconds += secs;
+        self.ema_expand = if self.ema_expand == 0.0 { secs } else { 0.9 * self.ema_expand + 0.1 * secs };
+        let t = Instant::now();
+        match self.st.publish(self.eng, h, kids) {
+            Ok(Published::Done) => {
+                self.st.status.publications += 1;
+                let now = self.elapsed();
+                if now > self.p.deadline {
+                    self.st.status.late_publications += 1;
+                    let over = now - self.p.deadline;
+                    if over > self.st.status.deadline_overrun_seconds {
+                        self.st.status.deadline_overrun_seconds = over;
+                    }
+                }
+            }
+            Ok(Published::Duplicate) => self.st.status.duplicates += 1,
+            Ok(Published::NodeLimit) => {
+                self.st.status.node_limit = true;
+                self.stop.store(true, Ordering::Release);
+            }
+            Err(e) => {
+                self.st.status.errors.push(e);
+                self.stop.store(true, Ordering::Release);
+            }
+        }
+        self.st.status.publish_seconds += t.elapsed().as_secs_f64();
+    }
+
+    fn drain(&mut self) {
+        while let Ok(r) = self.results.try_recv() {
+            self.publish_result(r);
+        }
+    }
+
+    /// GrowingWorkers.service: publish finished work, then queue selections.
+    fn service(&mut self) {
+        self.drain();
+        if self.stop.load(Ordering::Acquire) || self.elapsed() >= self.p.expand_until {
+            return;
+        }
+        let target = if self.p.target > 0 {
+            self.p.target
+        } else if self.ema_expand > 0.0 {
+            (2 + (2.0 * self.last_step / self.ema_expand).ceil() as usize).clamp(4, 64)
+        } else {
+            4
+        };
+        let t = Instant::now();
+        let mut tries = 0;
+        while self.inflight.len() < target && self.st.status.attempts < self.p.max_attempts && tries < 2 * target {
+            tries += 1;
+            self.st.status.attempts += 1;
+            let player = self.player;
+            self.player = 1 - player;
+            let sel = match self.st.select(self.eng, player) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.st.status.errors.push(e);
+                    self.stop.store(true, Ordering::Release);
+                    break;
+                }
+            };
+            let Some(h) = sel else {
+                self.st.status.select_none += 1;
+                continue;
+            };
+            if self.inflight.contains(&h) {
+                self.st.status.duplicates += 1;
+                continue;
+            }
+            let payload = match &self.st.nodes[h as usize].payload {
+                Some(p) => p.clone(),
+                None => {
+                    self.st.status.errors.push("Selected leaf has no record".into());
+                    self.stop.store(true, Ordering::Release);
+                    break;
+                }
+            };
+            self.inflight.insert(h);
+            if let Some(tx) = &self.tasks {
+                let _ = tx.send(Task { h, payload });
+            }
+        }
+        self.st.status.max_inflight = self.st.status.max_inflight.max(self.inflight.len());
+        self.st.status.select_seconds += t.elapsed().as_secs_f64();
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.tasks = None;
+        for handle in self.handles.drain(..) {
+            match handle.join() {
+                Ok(e) => self.evals.push(e),
+                Err(_) => self.st.status.errors.push("expander thread panicked".into()),
+            }
+        }
+        self.drain();
+        self.inflight.clear();
+    }
+
+    fn solve_once(&mut self, joined: bool) -> PyResult<()> {
+        let t = Instant::now();
+        self.st.step(self.eng)?;
+        self.last_step = t.elapsed().as_secs_f64();
+        self.st.status.step_seconds += self.last_step;
+        let now = self.elapsed();
+        self.st.record_timed(self.eng, self.p.root, now);
+        if !joined {
+            self.service();
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> PyResult<()> {
+        let mut joined = false;
+        let mut i = 0u64;
+        let result = (|| -> PyResult<()> {
+            loop {
+                if !joined && self.elapsed() >= self.p.expand_until {
+                    self.stop_and_join();
+                    joined = true;
+                }
+                self.solve_once(joined)?;
+                i += 1;
+                if i >= self.p.max_iterations || self.elapsed() >= self.p.budget {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        if !joined {
+            self.stop_and_join();
+        }
+        result?;
+        if !joined {
+            // In-flight evaluations may have published after the last pass.
+            self.solve_once(true)?;
+        }
+        let _ = &self.pending;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Python surface.
+
+type ChildTuple = (String, String, String, bool, u64, Option<u8>, String, String, f64, i8, String, String);
+/// (parent index, first native child id, children); children get consecutive
+/// tree indices in publication order.
+type LogEntry = (u32, u32, Vec<ChildTuple>);
+
+fn log_entry(e: &(u32, u32, u32, Vec<ChildOut>)) -> LogEntry {
+    let (h, _first_child, first_native, kids) = e;
+    (*h, *first_native, kids.iter().map(|c| {
+        (c.action.clone(), c.fen.clone(), c.key.placement.clone(), c.key.turn, c.key.rights, c.key.ep,
+         c.obs_white.clone(), c.obs_black.clone(), c.value, if c.terminal { -1 } else { c.actor as i8 },
+         c.info[0].clone(), c.info[1].clone())
+    }).collect())
+}
+
+#[pyclass(unsendable)]
+pub struct ObscuroTree {
+    st: TreeState,
+    engine: Option<EqEngine>,
+}
+
+type NodeSpec = (i64, u32, u8, u8, u32, u32, Vec<u32>, Vec<f64>, String, String);
+type PayloadSpec = (u32, String, Vec<(String, bool, u64, Option<u8>)>, Vec<(String, String)>, Vec<(String, String)>);
+
+fn take_engine(engine: &Bound<'_, EqEngine>) -> EqEngine {
+    let mut guard = engine.borrow_mut();
+    std::mem::replace(&mut *guard, EqEngine::new(vec![0; 624], 624))
+}
+
+fn put_engine(engine: &Bound<'_, EqEngine>, e: EqEngine) {
+    let mut guard = engine.borrow_mut();
+    *guard = e;
+}
+
+impl ObscuroTree {
+    fn eng(&mut self) -> PyResult<&mut EqEngine> {
+        self.engine.as_mut().ok_or_else(|| PyValueError::new_err("attach an engine first"))
+    }
+}
+
+#[pymethods]
+impl ObscuroTree {
+    /// nodes: (parent or -1, slot, role, actor, native id, engine infoset,
+    /// children in action-index order, chance probabilities).
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    fn new(nodes: Vec<NodeSpec>, payloads: Vec<PayloadSpec>, infosets: Vec<(u8, String, u32)>,
+           labels: Vec<(u32, Vec<String>)>, new: Vec<u32>, frontier: Vec<u32>, roots: Vec<u32>,
+           plain: bool, plain_weights: Vec<f64>, groups: Vec<(String, Vec<(u32, f64)>, f64, f64)>,
+           rm_r: Vec<(f64, f64)>, rm_last: Vec<(f64, f64)>, mm_r: Vec<f64>, mm_last: Vec<f64>,
+           last_margins: Vec<f64>, iteration: u64, perspective: bool, max_nodes: usize,
+           rng_words: Vec<u32>, rng_index: usize) -> PyResult<Self> {
+        if rng_words.len() != 624 {
+            return Err(PyValueError::new_err("CPython Mersenne Twister state required"));
+        }
+        let count = nodes.len();
+        let mut tnodes = Vec::with_capacity(count);
+        let mut info_strs: Vec<String> = Vec::new();
+        let mut info_ids: FxHashMap<String, u32> = FxHashMap::default();
+        let mut sid = |s: String| -> u32 {
+            if let Some(&i) = info_ids.get(&s) {
+                return i;
+            }
+            let i = info_strs.len() as u32;
+            info_ids.insert(s.clone(), i);
+            info_strs.push(s);
+            i
+        };
+        for (parent, slot, role, actor, native, iset, children, probs, i0, i1) in nodes {
+            let info = [sid(i0), sid(i1)];
+            if role > CHANCE || children.iter().any(|&c| c as usize >= count) {
+                return Err(PyValueError::new_err("bad node spec"));
+            }
+            tnodes.push(TNode {
+                native,
+                parent: if parent < 0 { NONE } else { parent as u32 },
+                slot,
+                role,
+                actor,
+                iset,
+                children,
+                probs,
+                payload: None,
+                info,
+            });
+        }
+        for (idx, fen, positions, e0, e1) in payloads {
+            let mut chain: Option<Arc<Chain>> = None;
+            for (placement, turn, rights, ep) in positions {
+                chain = Some(Arc::new(Chain { key: PosKey { placement, turn, rights, ep }, prev: chain }));
+            }
+            let node = tnodes.get_mut(idx as usize).ok_or_else(|| PyValueError::new_err("payload index"))?;
+            node.payload = Some(Arc::new(Payload { fen, chain, private: [Priv::from_events(&e0), Priv::from_events(&e1)] }));
+        }
+        let next_iset = infosets.iter().map(|(_, _, i)| i + 1).max().unwrap_or(0);
+        let intern = infosets.into_iter().map(|(p, s, i)| ((p, s), i)).collect();
+        let n_groups = groups.len();
+        let groups: Vec<Group> = groups.into_iter()
+            .map(|(key, chance, alternate, alpha)| Group { key, chance, alternate, alpha }).collect();
+        let mut st = TreeState {
+            is_new: vec![false; count],
+            nodes: tnodes,
+            new_groups: FxHashMap::default(),
+            intern,
+            next_iset,
+            added_infosets: Vec::new(),
+            labels: labels.into_iter().collect(),
+            frontier,
+            roots,
+            plain,
+            plain_weights,
+            groups,
+            rms: RootRms {
+                r: rm_r.into_iter().map(|(a, b)| [a, b]).collect(),
+                last: rm_last.into_iter().map(|(a, b)| [a, b]).collect(),
+                mm_r,
+                mm_last,
+            },
+            root_stats: Stats::new(n_groups),
+            stats: FxHashMap::default(),
+            last_margins,
+            last_values: Vec::new(),
+            iteration,
+            revision: 0,
+            perspective,
+            max_nodes,
+            rng: Mt19937::from_state(&rng_words, rng_index),
+            log: Vec::new(),
+            log_cursor: 0,
+            info_strs,
+            info_ids,
+            timed: Vec::new(),
+            status: Status::default(),
+            scratch: PassScratch::default(),
+            fast_pass: true,
+            dirty: Vec::new(),
+        };
+        for h in new {
+            st.add_new(h);
+        }
+        Ok(ObscuroTree { st, engine: None })
+    }
+
+    fn attach(&mut self, engine: &Bound<'_, EqEngine>) {
+        self.engine = Some(take_engine(engine));
+    }
+
+    fn detach(&mut self, engine: &Bound<'_, EqEngine>) -> PyResult<()> {
+        let e = self.engine.take().ok_or_else(|| PyValueError::new_err("no engine attached"))?;
+        put_engine(engine, e);
+        Ok(())
+    }
+
+    fn step(&mut self) -> PyResult<Vec<f64>> {
+        let mut eng = self.engine.take().ok_or_else(|| PyValueError::new_err("attach an engine first"))?;
+        let r = self.st.step(&mut eng);
+        self.engine = Some(eng);
+        r?;
+        Ok(self.st.last_values.clone())
+    }
+
+    fn select(&mut self, player: u8) -> PyResult<Option<u32>> {
+        let eng = self.engine.take().ok_or_else(|| PyValueError::new_err("attach an engine first"))?;
+        let r = self.st.select(&eng, player);
+        self.engine = Some(eng);
+        r.map_err(PyValueError::new_err)
+    }
+
+    /// Expand and publish one leaf with a caller-owned evaluator. Returns
+    /// "done", "duplicate" or "node-limit".
+    fn expand_publish(&mut self, h: u32, evaluator: &Bound<'_, ObscuroSfEvaluator>) -> PyResult<&'static str> {
+        let payload = self.st.nodes.get(h as usize).and_then(|n| n.payload.clone())
+            .ok_or_else(|| PyValueError::new_err("not an expandable leaf"))?;
+        let kids = {
+            let mut ev = evaluator.borrow_mut();
+            let e = ev.inner.as_mut().ok_or_else(|| PyValueError::new_err("closed evaluator"))?;
+            expand(&payload, self.st.perspective, e).map_err(PyRuntimeError::new_err)?
+        };
+        self.eng()?;
+        let mut eng = self.engine.take().unwrap();
+        let r = self.st.publish(&mut eng, h, kids);
+        self.engine = Some(eng);
+        match r.map_err(PyValueError::new_err)? {
+            Published::Done => Ok("done"),
+            Published::Duplicate => Ok("duplicate"),
+            Published::NodeLimit => Ok("node-limit"),
+        }
+    }
+
+    fn new_list(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = (0..self.st.nodes.len() as u32).filter(|&h| self.st.is_new[h as usize]).collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn root_state(&self) -> (Vec<(f64, f64)>, Vec<(f64, f64)>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let rms = &self.st.rms;
+        (rms.r.iter().map(|x| (x[0], x[1])).collect(), rms.last.iter().map(|x| (x[0], x[1])).collect(),
+         rms.mm_r.clone(), rms.mm_last.clone(), self.st.last_margins.clone())
+    }
+
+    fn set_root_state(&mut self, r: Vec<(f64, f64)>, last: Vec<(f64, f64)>, mm_r: Vec<f64>, mm_last: Vec<f64>) {
+        self.st.rms = RootRms {
+            r: r.into_iter().map(|(a, b)| [a, b]).collect(),
+            last: last.into_iter().map(|(a, b)| [a, b]).collect(),
+            mm_r,
+            mm_last,
+        };
+    }
+
+    fn root_weights(&self) -> Vec<f64> {
+        self.st.root_weights()
+    }
+
+    fn rng_state(&self) -> (Vec<u32>, usize) {
+        (self.st.rng.mt.to_vec(), self.st.rng.index)
+    }
+
+    fn set_rng_state(&mut self, words: Vec<u32>, index: usize) {
+        self.st.rng = Mt19937::from_state(&words, index);
+    }
+
+    #[getter]
+    fn iteration(&self) -> u64 {
+        self.st.iteration
+    }
+
+    #[getter]
+    fn revision(&self) -> u64 {
+        self.st.revision
+    }
+
+    #[getter]
+    fn node_count(&self) -> usize {
+        self.st.nodes.len()
+    }
+
+    #[getter]
+    fn last_values(&self) -> Vec<f64> {
+        self.st.last_values.clone()
+    }
+
+    /// Publications since the last call: (parent index, first native child
+    /// id, [(action, fen, placement, turn, rights, key_ep, obs_white,
+    /// obs_black, value, actor or -1 for terminal, info0, info1)]).
+    #[allow(clippy::type_complexity)]
+    fn take_log(&mut self) -> Vec<LogEntry> {
+        let start = self.st.log_cursor;
+        self.st.log_cursor = self.st.log.len();
+        self.st.log[start..].iter().map(log_entry).collect()
+    }
+
+    fn frontier_values(&self) -> PyResult<Vec<f64>> {
+        let eng = self.engine.as_ref().ok_or_else(|| PyValueError::new_err("attach an engine first"))?;
+        Ok(self.st.frontier_values(eng))
+    }
+
+    /// Frontier values with the engine passed explicitly (after a search).
+    fn frontier_values_with(&self, engine: &Bound<'_, EqEngine>) -> Vec<f64> {
+        self.st.frontier_values(&engine.borrow())
+    }
+
+    /// Current policy at one engine infoset with n actions.
+    fn strategy_with(&self, engine: &Bound<'_, EqEngine>, infoset: u32, n: usize) -> Vec<f64> {
+        engine.borrow().strategy_n(infoset, n)
+    }
+
+    /// (max depth, mean depth) of leaves/terminals below the frontier roots,
+    /// and the number of acting infosets.
+    fn tree_stats(&self) -> (usize, f64, usize) {
+        let (mut max, mut sum, mut count) = (0usize, 0usize, 0usize);
+        let mut stack: Vec<(u32, usize)> = self.st.frontier.iter().map(|&h| (h, 0)).collect();
+        while let Some((h, d)) = stack.pop() {
+            let n = &self.st.nodes[h as usize];
+            if n.children.is_empty() {
+                max = max.max(d);
+                sum += d;
+                count += 1;
+            }
+            stack.extend(n.children.iter().map(|&c| (c, d + 1)));
+        }
+        (max, if count > 0 { sum as f64 / count as f64 } else { 0.0 }, self.st.labels.len())
+    }
+
+    /// Carryover data for the next turn (see TreeState::retain). Errors:
+    /// ValueError for incomplete groups (as the Python path).
+    #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (engine, our_info, k, entries=true))]
+    fn retain(&self, engine: &Bound<'_, EqEngine>, our_info: &str, k: usize, entries: bool)
+        -> PyResult<(Vec<u32>, Vec<u32>, Vec<(String, Vec<(u32, f64, f64, f64)>, f64, Vec<(String, String, f64, f64)>)>, Vec<(u32, u32, LogEntry)>)> {
+        let r = self.st.retain(&engine.borrow(), our_info, k).map_err(PyValueError::new_err)?;
+        let entries = if !entries { Vec::new() } else { r.entries.iter().map(|&i| {
+            let e = &self.st.log[i];
+            (e.0, e.1, log_entry(e))
+        }).collect() };
+        Ok((r.current, r.active, r.groups, entries))
+    }
+
+    /// Records (fen, position keys) of the given nodes, for state keys.
+    fn records_of(&self, nodes: Vec<u32>) -> Vec<Option<(String, Vec<(String, bool, u64, Option<u8>)>)>> {
+        nodes.into_iter().map(|h| self.st.record_of(h)).collect()
+    }
+
+    /// Build the next turn's tree natively: copy the retained subtrees under
+    /// the old profile into a fresh engine, then add new singleton roots.
+    /// Groups: retained (old frontier indices, chance) then new roots, each
+    /// with its alternate and alpha; every node starts New.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyo3(signature = (old_engine, new_engine, retained_groups, new_roots, perspective, max_nodes, rng_words, rng_index))]
+    fn next_turn(&self, old_engine: &Bound<'_, EqEngine>, new_engine: &Bound<'_, EqEngine>,
+                 retained_groups: Vec<(String, Vec<(u32, f64)>, f64, f64)>,
+                 new_roots: Vec<(String, Vec<(String, bool, u64, Option<u8>)>, Vec<(String, String)>, Vec<(String, String)>, f64, String, String, f64, f64)>,
+                 perspective: bool, max_nodes: usize, rng_words: Vec<u32>, rng_index: usize) -> PyResult<ObscuroTree> {
+        let oe = old_engine.borrow();
+        let mut ne = new_engine.borrow_mut();
+        let mut st = TreeState::blank(perspective, max_nodes, Mt19937::from_state(&rng_words, rng_index));
+        let mut seeded = std::collections::HashSet::new();
+        let mut groups = Vec::new();
+        for (info, chance, alternate, alpha) in retained_groups {
+            let mut rows = Vec::new();
+            for (h, p) in chance {
+                if h as usize >= self.st.nodes.len() {
+                    return Err(PyValueError::new_err("retained index outside tree"));
+                }
+                let (idx, _) = st.copy_from(&self.st, &oe, &mut ne, h, NONE, 0, &mut seeded)?;
+                rows.push((idx, p));
+            }
+            groups.push(Group { key: info, chance: rows, alternate, alpha });
+        }
+        for (fen, positions, e0, e1, value, i0, i1, alternate, alpha) in new_roots {
+            let mut chain: Option<Arc<Chain>> = None;
+            for (placement, turn, rights, ep) in positions {
+                chain = Some(Arc::new(Chain { key: PosKey { placement, turn, rights, ep }, prev: chain }));
+            }
+            let info = [st.info_id(&i0), st.info_id(&i1)];
+            let iset = st.intern(0, &i0);
+            let native = ne.add_node(true, false, value, 0.0, iset);
+            let idx = st.nodes.len() as u32;
+            st.nodes.push(TNode { native, parent: NONE, slot: 0, role: LEAF, actor: 0, iset, children: Vec::new(),
+                probs: Vec::new(), info,
+                payload: Some(Arc::new(Payload { fen, chain, private: [Priv::from_events(&e0), Priv::from_events(&e1)] })) });
+            st.is_new.push(false);
+            groups.push(Group { key: i1, chance: vec![(idx, 1.0)], alternate, alpha });
+        }
+        for g in &groups {
+            let probs: Vec<f64> = g.chance.iter().map(|(_, p)| *p).collect();
+            let natives: Vec<u32> = g.chance.iter().map(|(h, _)| st.nodes[*h as usize].native).collect();
+            st.roots.push(ne.add_chance_node(probs, natives)?);
+            st.frontier.extend(g.chance.iter().map(|(h, _)| *h));
+        }
+        let n = groups.len();
+        st.rms = RootRms { r: vec![[0.0; 2]; n], last: vec![[0.0; 2]; n], mm_r: vec![0.0; n], mm_last: vec![0.0; n] };
+        st.root_stats = Stats::new(n);
+        st.groups = groups;
+        for h in 0..st.nodes.len() as u32 {
+            st.add_new(h);
+        }
+        st.added_infosets.clear();
+        Ok(ObscuroTree { st, engine: None })
+    }
+
+    /// If no expanded decision has our infoset, expand (as initialization) the
+    /// first current boundary leaf. Returns whether an expansion happened.
+    fn expand_initial(&mut self, engine: &Bound<'_, EqEngine>, our_info: &str,
+                      evaluator: &Bound<'_, ObscuroSfEvaluator>) -> PyResult<bool> {
+        let Some(&our) = self.st.info_ids.get(our_info) else {
+            return Err(PyValueError::new_err("our infoset is not in the tree"));
+        };
+        if self.st.nodes.iter().any(|n| n.info[0] == our && n.role == US) {
+            return Ok(false);
+        }
+        let h = (0..self.st.nodes.len() as u32).find(|&h| {
+            let n = &self.st.nodes[h as usize];
+            n.info[0] == our && n.role == LEAF && n.actor == 0
+        }).ok_or_else(|| PyValueError::new_err("no current boundary to initialize"))?;
+        let payload = self.st.nodes[h as usize].payload.clone().ok_or_else(|| PyValueError::new_err("no record"))?;
+        let kids = {
+            let mut ev = evaluator.borrow_mut();
+            let e = ev.inner.as_mut().ok_or_else(|| PyValueError::new_err("closed evaluator"))?;
+            expand(&payload, self.st.perspective, e).map_err(PyRuntimeError::new_err)?
+        };
+        let mut eng = take_engine(engine);
+        let r = self.st.publish_as(&mut eng, h, kids, true);
+        put_engine(engine, eng);
+        match r.map_err(PyValueError::new_err)? {
+            Published::Done => Ok(true),
+            _ => Err(PyValueError::new_err("initial expansion exceeds the node limit")),
+        }
+    }
+
+    /// Everything the native decision needs: our root labels and current
+    /// probabilities, Resolve enter probabilities, Maxmargin policy, and the
+    /// previous-search expectation conditional on entry.
+    #[allow(clippy::type_complexity)]
+    fn decision_data(&self, engine: &Bound<'_, EqEngine>, our_info: &str)
+        -> PyResult<(Vec<String>, Vec<f64>, Vec<f64>, Vec<f64>, f64)> {
+        let eng = engine.borrow();
+        let iset = *self.st.intern.get(&(0, our_info.to_string()))
+            .ok_or_else(|| PyValueError::new_err("our infoset is not in the tree"))?;
+        let labels = self.st.labels.get(&iset).cloned()
+            .ok_or_else(|| PyValueError::new_err("our infoset is not expanded"))?;
+        let probs = eng.strategy_n(iset, labels.len());
+        let values = self.st.frontier_values(&eng);
+        let at: FxHashMap<u32, f64> = self.st.frontier.iter().copied().zip(values).collect();
+        let (mut num, mut den) = (0.0, 0.0);
+        if self.st.plain {
+            for (h, w) in self.st.frontier.iter().zip(&self.st.plain_weights) {
+                num += w * at[h];
+                den += w;
+            }
+        } else {
+            for (g, q) in self.st.groups.iter().zip(self.st.root_weights()) {
+                for (h, p) in &g.chance {
+                    num += p * q * at[h];
+                    den += p * q;
+                }
+            }
+        }
+        if den <= 0.0 {
+            return Err(PyValueError::new_err("Previous-search expectation needs positive continuation entry mass"));
+        }
+        let (enters, mm) = if self.st.plain { (Vec::new(), Vec::new()) } else { (self.st.rms.enter(), self.st.rms.maxmargin()) };
+        Ok((labels, probs, enters, mm, num / den))
+    }
+
+    /// (engine infoset, action labels) of our infoset, if it is expanded.
+    fn root_key(&self, our_info: &str) -> Option<(u32, Vec<String>)> {
+        let iset = *self.st.intern.get(&(0, our_info.to_string()))?;
+        Some((iset, self.st.labels.get(&iset)?.clone()))
+    }
+
+    /// Use the dense-scratch trusted pass (default) or the engine's own.
+    fn set_fast_pass(&mut self, on: bool) {
+        self.st.fast_pass = on;
+    }
+
+    /// Debug: per root group, (alternate, alpha, [(fen or "", chance, root value,
+    /// [(our action, value after it)])]) under the engine's current profile.
+    #[allow(clippy::type_complexity)]
+    fn root_debug(&self, engine: &Bound<'_, EqEngine>) -> Vec<(f64, f64, Vec<(String, f64, f64, Vec<(String, f64)>)>)> {
+        let eng = engine.borrow();
+        let st = &self.st;
+        let mut memo: FxHashMap<u32, f64> = FxHashMap::default();
+        fn val(st: &TreeState, eng: &EqEngine, h: u32, memo: &mut FxHashMap<u32, f64>) -> f64 {
+            if let Some(v) = memo.get(&h) { return *v; }
+            let node = &st.nodes[h as usize];
+            let v = if node.children.is_empty() {
+                eng.nodes[node.native as usize].leaf_value
+            } else {
+                let w = if node.role == CHANCE { node.probs.clone() } else { eng.strategy_n(node.iset, node.children.len()) };
+                w.iter().zip(&node.children).map(|(p, &c)| p * val(st, eng, c, memo)).sum()
+            };
+            memo.insert(h, v);
+            v
+        }
+        st.groups.iter().map(|g| {
+            let rows = g.chance.iter().map(|&(h, p)| {
+                let node = &st.nodes[h as usize];
+                let fen = st.record_of(h).map(|r| r.0).unwrap_or_default();
+                let labels = st.labels.get(&node.iset).cloned().unwrap_or_default();
+                let acts = if node.role == US {
+                    node.children.iter().enumerate().map(|(i, &c)| (labels.get(i).cloned().unwrap_or_default(), val(st, &eng, c, &mut memo))).collect()
+                } else { Vec::new() };
+                (fen, p, val(st, &eng, h, &mut memo), acts)
+            }).collect();
+            (g.alternate, g.alpha, rows)
+        }).collect()
+    }
+
+    fn group_keys(&self) -> Vec<String> {
+        self.st.groups.iter().map(|g| g.key.clone()).collect()
+    }
+
+    #[getter]
+    fn plain(&self) -> bool {
+        self.st.plain
+    }
+
+    fn take_infosets(&mut self) -> Vec<(u8, String, u32)> {
+        std::mem::take(&mut self.st.added_infosets)
+    }
+
+    fn take_timed(&mut self) -> Vec<(f64, Vec<u32>)> {
+        std::mem::take(&mut self.st.timed)
+    }
+
+    /// Run the concurrent search: the caller's thread is the solver (GIL
+    /// released), two threads expand with the given evaluators. Times are
+    /// seconds since the decision started; `elapsed0` is the time already
+    /// spent when this is called. Returns a status dict.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (engine, evaluators, elapsed0, expand_until, deadline, budget, max_iterations, max_attempts, root=None, target=0))]
+    fn search<'py>(&mut self, py: Python<'py>, engine: &Bound<'py, EqEngine>,
+                   evaluators: Vec<Bound<'py, ObscuroSfEvaluator>>, elapsed0: f64, expand_until: f64,
+                   deadline: f64, budget: f64, max_iterations: u64, max_attempts: u64,
+                   root: Option<(u32, usize)>, target: usize) -> PyResult<Bound<'py, PyDict>> {
+        if evaluators.is_empty() {
+            return Err(PyValueError::new_err("at least one evaluator required"));
+        }
+        let mut evals = Vec::new();
+        for e in &evaluators {
+            let inner = e.borrow_mut().inner.take();
+            match inner {
+                Some(x) => evals.push(x),
+                None => {
+                    // Return the ones already taken before failing.
+                    for (ev, x) in evaluators.iter().zip(evals) {
+                        ev.borrow_mut().inner = Some(x);
+                    }
+                    return Err(PyValueError::new_err("closed evaluator"));
+                }
+            }
+        }
+        let mut eng = take_engine(engine);
+        let params = SearchParams { elapsed0, expand_until, deadline, budget, max_iterations, max_attempts, root, target };
+        let st = &mut self.st;
+        let perspective = st.perspective;
+        let (result, evals) = py.detach(|| {
+            let (task_tx, task_rx) = mpsc::channel::<Task>();
+            let (res_tx, res_rx) = mpsc::channel::<TaskResult>();
+            let task_rx = Arc::new(Mutex::new(task_rx));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut handles = Vec::new();
+            let mut spare = Vec::new();
+            let start_threads = elapsed0 < expand_until;
+            for (i, ev) in evals.into_iter().enumerate() {
+                if !start_threads {
+                    spare.push(ev);
+                    continue;
+                }
+                let (rx, tx, stop) = (task_rx.clone(), res_tx.clone(), stop.clone());
+                handles.push(std::thread::Builder::new().name(format!("obscuro-native-expander-{i}"))
+                    .spawn(move || expander_loop(rx, tx, stop, ev, perspective)).expect("spawn expander"));
+            }
+            drop(res_tx);
+            let mut lp = Loop {
+                st,
+                eng: &mut eng,
+                p: &params,
+                t0: Instant::now(),
+                tasks: Some(task_tx),
+                results: res_rx,
+                stop,
+                handles,
+                evals: spare,
+                inflight: HashSet::new(),
+                pending: Vec::new(),
+                player: 0,
+                ema_expand: 0.0,
+                last_step: 0.0,
+            };
+            let r = lp.run();
+            if !lp.handles.is_empty() {
+                lp.stop_and_join();
+            }
+            let evals = std::mem::take(&mut lp.evals);
+            (r, evals)
+        });
+        put_engine(engine, eng);
+        for (ev, x) in evaluators.iter().zip(evals) {
+            ev.borrow_mut().inner = Some(x);
+        }
+        result?;
+        let s = &self.st.status;
+        let d = PyDict::new(py);
+        d.set_item("worker_count", evaluators.len())?;
+        d.set_item("publications", s.publications)?;
+        d.set_item("attempts", s.attempts)?;
+        d.set_item("duplicates", s.duplicates)?;
+        d.set_item("select_none", s.select_none)?;
+        d.set_item("cond_missing", s.cond_missing)?;
+        d.set_item("evaluations", s.evaluations)?;
+        d.set_item("inflight", 0)?;
+        d.set_item("max_inflight", s.max_inflight)?;
+        d.set_item("errors", s.errors.clone())?;
+        d.set_item("node_limit", s.node_limit)?;
+        d.set_item("late_publications", s.late_publications)?;
+        d.set_item("deadline_overrun_seconds", s.deadline_overrun_seconds)?;
+        d.set_item("expand_seconds", s.expand_seconds)?;
+        d.set_item("publish_seconds", s.publish_seconds)?;
+        d.set_item("select_seconds", s.select_seconds)?;
+        d.set_item("step_seconds", s.step_seconds)?;
+        d.set_item("iterations", self.st.iteration)?;
+        d.set_item("stopped", true)?;
+        Ok(d)
+    }
+}
+
+/// Expand one record outside a tree (tests): children in UCI order as
+/// (action, fen, placement, turn, rights, key_ep, obs_white, obs_black,
+/// value, actor or -1 if terminal, info0, info1).
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn obscuro_expand_record(fen: String, positions: Vec<(String, bool, u64, Option<u8>)>,
+                             events0: Vec<(String, String)>, events1: Vec<(String, String)>,
+                             perspective: bool, evaluator: &Bound<'_, ObscuroSfEvaluator>)
+    -> PyResult<Vec<(String, String, String, bool, u64, Option<u8>, String, String, f64, i8, String, String)>> {
+    let mut chain: Option<Arc<Chain>> = None;
+    for (placement, turn, rights, ep) in positions {
+        chain = Some(Arc::new(Chain { key: PosKey { placement, turn, rights, ep }, prev: chain }));
+    }
+    let payload = Payload { fen, chain, private: [Priv::from_events(&events0), Priv::from_events(&events1)] };
+    let mut ev = evaluator.borrow_mut();
+    let e = ev.inner.as_mut().ok_or_else(|| PyValueError::new_err("closed evaluator"))?;
+    let kids = expand(&payload, perspective, e).map_err(PyRuntimeError::new_err)?;
+    Ok(kids.into_iter().map(|c| {
+        let [i0, i1] = c.info;
+        (c.action, c.fen, c.key.placement, c.key.turn, c.key.rights, c.key.ep, c.obs_white, c.obs_black,
+         c.value, if c.terminal { -1 } else { c.actor as i8 }, i0, i1)
+    }).collect())
+}

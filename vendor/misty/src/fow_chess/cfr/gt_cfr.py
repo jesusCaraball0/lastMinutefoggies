@@ -1840,7 +1840,12 @@ def solve_multiroot_rust_tree(
 
     if not root_boards:
         raise ValueError("at least one root required")
-    if full_cfv_backprop or resolve_gadget or _eq_toggles()[0] != "legacy":
+    # FOW_MISTY_LEGACY_SEED=1 restores Misty's pre-6a65ea0 behavior (reseed
+    # on every expansion, no shared-root signature check) for benchmarks
+    # against the original engine; the strict C.5 path raises when Misty's
+    # infoset abstraction merges histories with different action sets.
+    legacy_seed = os.environ.get("FOW_MISTY_LEGACY_SEED") == "1"
+    if not legacy_seed and (full_cfv_backprop or resolve_gadget or _eq_toggles()[0] != "legacy"):
         # Fresh native roots share one acting-player infoset. Arbitrary FENs
         # with different own observations/action spaces cannot form that game.
         # Reject before resetting caller-owned state or launching the evaluator.
@@ -1969,7 +1974,8 @@ def solve_multiroot_rust_tree(
     # and captures its old blueprint separately. Fresh full-CFV/gadget trees
     # initialize each infoset once as Appendix C.5 requires.
     initialize_once = ((full_cfv_backprop or resolve_gadget)
-                       and not (carryover_infosets or carryover_subtree))
+                       and not (carryover_infosets or carryover_subtree)
+                       and not legacy_seed)
     expansions_done = 0
     select_none = 0
     budget_spent_at = -1

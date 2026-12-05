@@ -13,7 +13,12 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use dashmap::DashSet;
 
 use pyo3::prelude::*;
+mod obscuro_children;
+mod obscuro_sf;
+mod obscuro_tree;
 use rayon::prelude::*;
+
+mod course_belief;
 
 // EXPERIMENT (2026-05-29): faster global allocator. The eq pass allocates a
 // per-node Vec (action_values + eq_current_strategy) per traverse per iter —
@@ -2218,6 +2223,11 @@ struct ActionStats {
     /// PCFR+ average-strategy numerator: sum over cf passes t of
     /// t^2 * own reach * played probability (diagnostic only).
     strategy_sum: f64,
+    /// Frozen pass: cf-reach weighted child value accumulated this pass, and the
+    /// resulting conditional action value u(x,y|I,a) of the latest pass in which
+    /// the owner traversed I with positive counterfactual reach (C.4 Q-bar).
+    cond_sum: f64,
+    cond_value: f64,
 }
 
 /// Per-infoset CFR state — one map of per-action stats, mirroring the six
@@ -2243,6 +2253,8 @@ struct EqInfoset {
     /// Shared by seed_expansion(local=true) and seed_expansion_once; cleared by
     /// optimizer reset/remap independently of retained PUCT action maps.
     seeded: bool,
+    /// True once a frozen pass produced conditional action values here.
+    cond_valid: bool,
 }
 
 #[pyclass]
@@ -2630,6 +2642,14 @@ fn eq_traverse_cf(
 struct EqContribution {
     visits: u64,
     actions: FxHashMap<u32, ActionStats>,
+    /// Owner counterfactual reach summed over expanded member histories.
+    norm: f64,
+    /// Unexpanded (leaf) member histories of an expanded infoset: their
+    /// constant leaf value applies to every action (partial-infoset Q-bar).
+    leaf_sum: f64,
+    leaf_norm: f64,
+    /// Side to move at this infoset's expanded nodes seen in the pass.
+    owner: Option<bool>,
 }
 
 fn eq_collect_frozen(
@@ -2645,7 +2665,16 @@ fn eq_collect_frozen(
         return if traverser_white { node.terminal_val_white } else { -node.terminal_val_white };
     }
     if node.child_nodes.is_empty() || scope.is_some_and(|s| !s.contains(&node_id)) {
-        return if traverser_white == perspective_white { node.leaf_value } else { -node.leaf_value };
+        let value = if traverser_white == perspective_white { node.leaf_value } else { -node.leaf_value };
+        if node.child_nodes.is_empty() && node.chance.is_none() && node.to_move_white == traverser_white
+            && infosets.get(node.infoset as usize).is_some_and(|i| !i.actions.is_empty()) {
+            // Unexpanded member of an expanded own infoset (diagnostic only:
+            // never touches regrets/predictors).
+            let c = contributions.entry(node.infoset as usize).or_default();
+            c.leaf_sum += cf_reach * value;
+            c.leaf_norm += cf_reach;
+        }
+        return value;
     }
     if let Some(probabilities) = &node.chance {
         return node.child_nodes.iter().zip(probabilities).map(|(&child, &p)| {
@@ -2664,10 +2693,13 @@ fn eq_collect_frozen(
     let value: f64 = strategy.iter().zip(&values).map(|(p, v)| p * v).sum();
     let contribution = contributions.entry(iset).or_default();
     contribution.visits += 1;
+    contribution.owner = Some(node.to_move_white);
+    if own { contribution.norm += cf_reach; }
     for (i, &key) in node.child_keys.iter().enumerate() {
         let stats = contribution.actions.entry(key).or_default();
         stats.last_strategy = strategy[i];
         if own {
+            stats.cond_sum += cf_reach * values[i];
             stats.last_regret += cf_reach * (values[i] - value);
             stats.visit_count += 1;
             stats.value_sum += values[i];
@@ -2681,10 +2713,20 @@ fn eq_apply_frozen(infosets: &mut [EqInfoset], contributions: FxHashMap<usize, E
     for (iset, contribution) in contributions {
         let im = &mut infosets[iset];
         im.visits += contribution.visits;
+        let norm = contribution.norm + contribution.leaf_norm;
+        if norm > 0.0 && owners.get(&iset).map_or(im.owner_white == Some(update_white) || contribution.norm == 0.0, |o| *o == update_white) {
+            // C.4 conditional values of this pass: expanded members' child
+            // values plus unexpanded members' constant leaf value.
+            for (key, stats) in im.actions.iter_mut() {
+                let own = contribution.actions.get(key).map_or(0.0, |d| d.cond_sum);
+                stats.cond_value = (own + contribution.leaf_sum) / norm;
+            }
+            im.cond_valid = true;
+        }
         for (key, delta) in contribution.actions {
             let stats = im.actions.entry(key).or_default();
             stats.last_strategy = delta.last_strategy;
-            if owners[&iset] == update_white {
+            if owners.get(&iset) == Some(&update_white) {
                 im.seeded = true;
                 im.owner_white = Some(update_white);
                 stats.regret = (stats.regret + delta.last_regret).max(0.0);
@@ -2726,6 +2768,30 @@ fn eq_eval(nodes: &[EqNode], infosets: &[EqInfoset], scope: Option<&FxHashSet<u3
 }
 
 impl EqEngine {
+    /// Same pass without the full-tree topology DFS: owners come from the
+    /// visited nodes themselves. For callers that validate topology on
+    /// publication (NativeGrowingSearch) and periodically re-run the checked pass.
+    fn frozen_pass_trusted(&mut self, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        use pyo3::exceptions::PyValueError;
+        if root_ids.len() != root_weights.len() || root_ids.is_empty()
+            || root_weights.iter().any(|w| !w.is_finite() || *w < 0.0)
+            || root_ids.iter().any(|&r| r as usize >= self.nodes.len()) {
+            return Err(PyValueError::new_err("Nonempty roots require matching finite nonnegative weights"));
+        }
+        let (values, contributions) = self.collect_pass(&root_ids, perspective_white, traverser_white, &root_weights);
+        let owners: FxHashMap<usize, bool> = contributions.iter()
+            .filter_map(|(&i, c)| c.owner.map(|o| (i, o))).collect();
+        eq_apply_frozen(&mut self.infosets, contributions, traverser_white, &owners);
+        Ok(values)
+    }
+
+    fn frozen_pass_inner(&mut self, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        let owners = self.validate_frozen(&root_ids, &root_weights)?;
+        let (values, contributions) = self.collect_pass(&root_ids, perspective_white, traverser_white, &root_weights);
+        eq_apply_frozen(&mut self.infosets, contributions, traverser_white, &owners);
+        Ok(values)
+    }
+
     fn seed_expansion_inner(
         &mut self,
         parent_id: u32,
@@ -3253,11 +3319,14 @@ impl EqEngine {
 
     /// One aggregate predictive RM+ traverser update. Values are from the frozen
     /// pre-update profile, in traverser POV; leaf storage remains perspective POV.
-    fn equilibrium_pass_frozen(&mut self, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
-        let owners = self.validate_frozen(&root_ids, &root_weights)?;
-        let (values, contributions) = self.collect_pass(&root_ids, perspective_white, traverser_white, &root_weights);
-        eq_apply_frozen(&mut self.infosets, contributions, traverser_white, &owners);
-        Ok(values)
+    fn equilibrium_pass_frozen_trusted(&mut self, py: Python<'_>, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        py.detach(|| self.frozen_pass_trusted(root_ids, perspective_white, traverser_white, root_weights))
+    }
+
+    fn equilibrium_pass_frozen(&mut self, py: Python<'_>, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        // Pure Rust data: release the GIL so expander threads can build and
+        // evaluate children (outside the shared FIFO lock) during the pass.
+        py.detach(|| self.frozen_pass_inner(root_ids, perspective_white, traverser_white, root_weights))
     }
 
     /// Alternating passes with explicitly supplied outside/chance reach for
@@ -3266,8 +3335,8 @@ impl EqEngine {
     fn equilibrium_pass_reach(&mut self, root_ids: Vec<u32>, perspective_white: bool, perspective_weights: Vec<f64>, opponent_weights: Vec<f64>) -> PyResult<()> {
         self.validate_frozen(&root_ids, &perspective_weights)?;
         self.validate_frozen(&root_ids, &opponent_weights)?;
-        self.equilibrium_pass_frozen(root_ids.clone(), perspective_white, perspective_white, perspective_weights)?;
-        self.equilibrium_pass_frozen(root_ids, perspective_white, !perspective_white, opponent_weights)?;
+        self.frozen_pass_inner(root_ids.clone(), perspective_white, perspective_white, perspective_weights)?;
+        self.frozen_pass_inner(root_ids, perspective_white, !perspective_white, opponent_weights)?;
         Ok(())
     }
 
@@ -3978,9 +4047,9 @@ impl EqEngine {
     /// As weighted, returning the perspective-pass frozen pre-update values.
     fn equilibrium_pass_weighted_values(&mut self, root_ids: Vec<u32>, perspective_white: bool, weights: Vec<f64>) -> PyResult<Vec<f64>> {
         self.validate_frozen(&root_ids, &weights)?;
-        let values = self.equilibrium_pass_frozen(root_ids.clone(), perspective_white, perspective_white, weights)?;
+        let values = self.frozen_pass_inner(root_ids.clone(), perspective_white, perspective_white, weights)?;
         let opponent = vec![1.0; root_ids.len()];
-        self.equilibrium_pass_frozen(root_ids, perspective_white, !perspective_white, opponent)?;
+        self.frozen_pass_inner(root_ids, perspective_white, !perspective_white, opponent)?;
         Ok(values)
     }
 
@@ -4301,6 +4370,15 @@ impl EqEngine {
     }
 
     // --- solution / snapshot accessors (read-side, for parity + extraction) ---
+
+    /// C.4 conditional action values u(x,y|I,a) from the latest frozen pass in
+    /// which I's owner traversed it with positive counterfactual reach (owner
+    /// perspective), or None if no such pass has happened yet.
+    fn conditional_values(&self, infoset: u32, keys: Vec<u32>) -> Option<Vec<f64>> {
+        let iset = self.infosets.get(infoset as usize)?;
+        if !iset.cond_valid { return None; }
+        keys.iter().map(|k| iset.actions.get(k).map(|a| a.cond_value)).collect()
+    }
 
     fn current_strategy(&self, infoset: u32, keys: Vec<u32>) -> Vec<f64> {
         if (infoset as usize) >= self.infosets.len() {
@@ -5162,9 +5240,16 @@ use xiangqi::*;
 #[pymodule]
 fn fow_rust(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ping, m)?)?;
+    m.add_function(wrap_pyfunction!(obscuro_children::obscuro_children, m)?)?;
+    m.add_class::<obscuro_sf::ObscuroSfEvaluator>()?;
+    m.add_class::<obscuro_tree::ObscuroTree>()?;
+    m.add_function(wrap_pyfunction!(obscuro_tree::obscuro_expand_record, m)?)?;
+    m.add_function(wrap_pyfunction!(obscuro_sf::python_chess_is_valid, m)?)?;
     m.add_function(wrap_pyfunction!(mt_res53_check, m)?)?;
     m.add_class::<EqEngine>()?;
     m.add_class::<PEnumState>()?;
+    m.add_class::<course_belief::CourseStateBelief>()?;
+    m.add_function(wrap_pyfunction!(course_belief::course_replay, m)?)?;
     #[cfg(feature = "mini")]
     m.add_class::<MiniPEnumState>()?;
     #[cfg(feature = "xiangqi")]
@@ -5222,7 +5307,7 @@ mod tests {
             e.link_children(root, vec![10, 11], vec![a, b]).unwrap();
             roots.push(root);
         }
-        e.equilibrium_pass_frozen(roots, true, true, vec![1.0, 1.0]).unwrap();
+        e.frozen_pass_inner(roots, true, true, vec![1.0, 1.0]).unwrap();
         assert_eq!(e.current_strategy(0, vec![10, 11]), vec![0.5, 0.5]);
         assert_eq!(e.last_regret_get(0, 10), 0.0);
         assert_eq!(e.last_regret_get(0, 11), 0.0);
@@ -5240,7 +5325,7 @@ mod tests {
             roots.push(root);
         }
         let chance = e.add_chance_node(vec![0.25, 0.75], roots).unwrap();
-        e.equilibrium_pass_frozen(vec![chance], true, true, vec![1.0]).unwrap();
+        e.frozen_pass_inner(vec![chance], true, true, vec![1.0]).unwrap();
         assert_eq!(e.last_regret_get(0, 10), -0.5);
         assert_eq!(e.last_regret_get(0, 11), 0.5);
         assert_eq!(e.current_strategy(0, vec![10, 11]), vec![0.0, 1.0]);

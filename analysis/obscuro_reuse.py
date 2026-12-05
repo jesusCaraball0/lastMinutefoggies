@@ -11,8 +11,9 @@ from fractions import Fraction
 from functools import cached_property
 import hashlib
 import json
+import uuid
 
-from analysis.obscuro_kluss import HistoryForest, ScopedContinuation
+from analysis.obscuro_kluss import HistoryForest, ScopedContinuation, is_trusted_build
 from analysis.obscuro_oracle import rational
 
 
@@ -26,6 +27,20 @@ class PrivateEvent:
             raise ValueError("Private evidence must be an observation or own-action token")
 
 
+_JSON_SAFE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789?-/_.")
+
+
+def _event_json(event, index):
+    # Byte-identical to json.dumps((kind, value), separators=(",", ":")) for
+    # values that need no escaping (board observations, UCI, game-over token).
+    value = event.value
+    if _JSON_SAFE.issuperset(value):
+        body = '["%s","%s"]' % (event.kind, value)
+    else:
+        body = json.dumps((event.kind, value), separators=(",", ":"))
+    return (("," if index else "") + body).encode()
+
+
 @dataclass(frozen=True)
 class PrivateHistory:
     events: tuple[PrivateEvent, ...] = ()
@@ -34,6 +49,36 @@ class PrivateHistory:
         object.__setattr__(self, "events", tuple(self.events))
         if any(not isinstance(e, PrivateEvent) for e in self.events):
             raise TypeError("Expected typed private events")
+
+    def __getstate__(self):
+        # The incremental infoset-hash cache (a hashlib state) is derived data.
+        state = dict(self.__dict__)
+        state.pop("_sha_prefix", None)
+        return state
+
+    def sha_prefix(self):
+        """sha256 state over the canonical JSON encoding minus its closing ']'.
+
+        Children made by ``extended`` copy the parent's state and add one
+        event, so the infoset ID costs O(1) per child instead of O(history).
+        """
+        state = self.__dict__.get("_sha_prefix")
+        if state is None:
+            state = hashlib.sha256(b"[")
+            for i, e in enumerate(self.events):
+                state.update(_event_json(e, i))
+            object.__setattr__(self, "_sha_prefix", state)
+        return state
+
+    def extended(self, kind, value):
+        """Trusted one-event append (types are this module's own) with hash reuse."""
+        event = PrivateEvent(kind, value)
+        new = object.__new__(PrivateHistory)
+        object.__setattr__(new, "events", self.events + (event,))
+        state = self.sha_prefix().copy()
+        state.update(_event_json(event, len(self.events)))
+        object.__setattr__(new, "_sha_prefix", state)
+        return new
 
     def observe(self, token):
         return PrivateHistory(self.events + (PrivateEvent("observation", token),))
@@ -87,6 +132,21 @@ class BlueprintSnapshot:
         # HistoryForest validates numeric-like inputs but deliberately retains
         # them. A blueprint must own immutable numeric copies, including its
         # continuation utilities and internal chance probabilities.
+        if is_trusted_build():
+            # Live search output: values are already exact Fractions; keep the
+            # forest and skip the invariant re-checks below.
+            if any((n.value_us is not None and type(n.value_us) is not Fraction)
+                   or any(e.probability is not None and type(e.probability) is not Fraction for e in n.edges)
+                   for n in self.forest.nodes):
+                object.__setattr__(self, "forest", HistoryForest(tuple(replace(n,
+                    value_us=rational(n.value_us) if n.value_us is not None else None,
+                    edges=tuple(replace(e, probability=rational(e.probability) if e.probability is not None else None)
+                                for e in n.edges)) for n in self.forest.nodes)))
+            object.__setattr__(self, "root_weights", tuple(sorted((h, rational(p)) for h, p in self.root_weights)))
+            object.__setattr__(self, "policies", tuple(sorted(self.policies, key=lambda p: (p.player, p.infoset))))
+            object.__setattr__(self, "evidence", tuple(sorted(self.evidence, key=lambda e: e.history)))
+            object.__setattr__(self, "_trusted", uuid.uuid4().hex)
+            return
         frozen_nodes = tuple(replace(n,
             value_us=rational(n.value_us) if n.value_us is not None else None,
             edges=tuple(replace(e, probability=rational(e.probability) if e.probability is not None else None)
@@ -161,6 +221,11 @@ class BlueprintSnapshot:
         return {e.history: e.private for e in self.evidence}
 
     def objective_fingerprint(self):
+        # A trusted live snapshot gets a unique per-object identity instead of
+        # hashing the whole tree; its receipts are only compared within a turn.
+        trusted = self.__dict__.get("_trusted")
+        if trusted:
+            return "trusted-objective-" + trusted
         return self._objective_fingerprint
 
     @cached_property
@@ -179,6 +244,9 @@ class BlueprintSnapshot:
                       for e in self.evidence]))
 
     def profile_fingerprint(self):
+        trusted = self.__dict__.get("_trusted")
+        if trusted:
+            return "trusted-profile-" + trusted
         return self._profile_fingerprint
 
     @cached_property

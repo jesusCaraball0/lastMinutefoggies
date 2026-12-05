@@ -59,7 +59,10 @@ def estimated_reach_gift(snapshot, histories):
 
     An opponent root infoset's histories must share its remembered sequence of
     opponent decisions/actions. Chance and our actions are not gift terms.
-    Conditional-value normalization is deliberately not applied to the CFVs.
+    Each term is on the conditional scale of the alternate it lowers: the
+    J' CFVs are divided by J's counterfactual reach normalizer. Unnormalized
+    CFVs carry the old root weight times our reach (often ~0.1), which made
+    the gift ~10x too small and left post-blunder alternates near +1.
     """
     return _estimated_reach_gift(snapshot, histories, evaluate_profile(snapshot))
 
@@ -84,13 +87,20 @@ def _estimated_reach_gift(snapshot, histories, evaluation):
     if any(path != paths[0] for path in paths):
         raise ValueError("Opponent root group lacks one perfect-recall ancestor sequence")
     values = evaluation.infoset_map()
-    terms = []
-    for info, action in paths[0]:
-        value = values[(1, info)]
-        action_value = dict(value.action_cfvs_us)[action]
-        terms.append(GiftTerm(info, action, value.cfv_us, action_value,
-                              max(Fraction(0), action_value - value.cfv_us)))
-    return ReachGift(evaluation.profile_id, histories, tuple(terms))
+    terms = tuple(conditional_gift_term(values[(1, info)], info, action) for info, action in paths[0])
+    return ReachGift(evaluation.profile_id, histories, terms)
+
+
+def conditional_gift_term(value, info, action):
+    """C.2 gift term [u(J'a') - u(J')]^+ at an opponent ancestor infoset J',
+    on the conditional value scale (CFVs divided by J's reach normalizer)."""
+    norm = rational(value.normalizer)
+    cfv, action_cfv = rational(value.cfv_us), rational(dict(value.action_cfvs_us)[action])
+    if norm > 0:
+        cfv, action_cfv = cfv/norm, action_cfv/norm
+    else:
+        cfv = action_cfv = Fraction(0)
+    return GiftTerm(info, action, cfv, action_cfv, max(Fraction(0), action_cfv-cfv))
 
 
 def new_root_alternate_us(leaf_us, previous_expected_us):

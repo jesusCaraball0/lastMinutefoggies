@@ -123,22 +123,22 @@ def observation(board: FowBoard, side: chess.Color) -> str:
     return ''.join((board.piece_at(sq).symbol() if board.piece_at(sq) else '-') if sq in visible else '?' for sq in range(64))
 
 
-def position_key(board: FowBoard):
+def position_key(board: FowBoard, *, board_fen=None):
     # EP distinguishes repetition positions only when FOW permits a capture.
     # python-chess's default key asks for *orthodox legal* EP and is unsuitable.
     ep = board.ep_square if any(board.generate_pseudo_legal_ep()) else None
-    return board.board_fen(), board.turn, int(board.clean_castling_rights()), ep
+    return (board.board_fen() if board_fen is None else board_fen), board.turn, int(board.clean_castling_rights()), ep
 
 
-def outcome(board: FowBoard, repetitions: Counter):
+def outcome(board: FowBoard, repetitions: Counter, *, key=None):
     opponent_king = board.king(not board.turn)
     if opponent_king is None or board.is_attacked_by(board.turn, opponent_king):
         return ('1-0' if board.turn else '0-1', 'King capturable')
-    if repetitions[position_key(board)] >= 3:
+    if repetitions[position_key(board) if key is None else key] >= 3:
         return ('1/2-1/2', 'Threefold repetition')
     if board.halfmove_clock >= 100:
         return ('1/2-1/2', '50-move rule')
-    if not fow_moves(board):
+    if next(board.generate_pseudo_legal_moves(), None) is None:
         return ('0-1' if board.turn else '1-0', 'No legal moves')
     return None
 

@@ -158,6 +158,74 @@ The extra iterations do not come from a faster pass: per-pass cost is higher tha
   | New | 0.74 | 1.20 | 3.13 |
   | Old | 0.76 | 1.24 | 3.21 |
 
+### Rerun: 200 games, same matchup (M5)
+
+- **Run:** `out/obscuro/match/g-cfpruned-vs-oldmisty-p100-s2000`, 100 colour pairs, seeds 2000–2099. These don't overlap the first run; all settings are as above.
+- **Result:** new scored **0.5525** (98 W, 25 D, 77 L), 95% interval **0.487–0.618**.
+- **By colour:** 0.60 as White, 0.505 as Black.
+- **Forfeits from an empty capped belief:** 5, all but one by old Misty (new 1, old 4).
+- **Move time:** median 0.90 s vs 0.89 s, p95 5.14 s vs 5.09 s. Both are slower than in the first run, which suggests more load on the machine during this run; the two engines are equal.
+- **Both runs combined (300 games, 150 pairs):** new scored **0.552**, 95% interval **0.498–0.605**. That is borderline significant, the lower bound just under 0.5. Of the ~16 points above an even score, forfeits account for a net 2 (old Misty forfeited 5 times, the new engine 3).
+
+## `obscuro-repro` systems measurements (K1.1, K2.3, M5): December 2026
+
+This section measures Jesus's integrated `obscuro-repro` path (`bots/obscuro_native/arena.py`, `IncrementalChessSession`), not the v1.6 path above.
+
+**Setup**
+- Bench: `experiments/obscuro/bench_repro.py`. It replays the 10 fixture games from both sides through the same objects as the native arena; the recorded move is played.
+- Engine settings: Stockfish 14 with the pinned network, `material` fallback, 0.5 s budget, 1 search worker, 256 roots.
+- Per-phase timings come from new telemetry fields only (`phase_seconds`, evaluator `eval_seconds`, arena `belief_seconds`, `peak_rss_mb`).
+
+**Finding 1: the exact belief was the binding constraint.**
+- The pure-Python `ExactStateBelief` took 15 s to go from 1.4k to 30k states, and 235 s for 381k states (game 0000, Black, ply 9).
+- From about 3k states, `prepare` exceeded the 0.5 s budget, so the search did 1 iteration per move.
+- Every one of the 20 game sides stopped by ply 15.
+- Live pilot (3 pairs against old Misty, `out/obscuro/match/h-repro-vs-oldmisty-pilot-p3-s3000`): 3 of 6 games were forfeited on `ResourceLimit` (100k states) at plies 36–56.
+
+**Fixes**
+- *Exact Python fast path*: `ExactStateBelief.advance`. The old loop is kept as `advance_reference`. 3.4× faster, with step-by-step differential tests.
+- *Native belief*: `fow_rust.CourseStateBelief` with the wrapper `NativeStateBelief`, now the default backend.
+  - It reproduces the referee and python-chess semantics that the Python keys depend on, including the ep square after every double push and python-chess castling letters.
+  - Tests check every state, private history and root sample for equality with the Python belief, and check the referee primitives against python-chess on 80 random 300-ply games.
+
+| States after the update (game 0000, Black) | Python | Native |
+|---|---|---|
+| 1.4k → 30k (ply 7) | 51 s (15 s fast path) | 0.02 s |
+| 22.7k → 381k (ply 9) | 235 s (fast path) | 0.26 s |
+| 680k → 7.5M (ply 15) | — | 7.7 s, 8 GB RSS |
+
+Native costs about 1 KB per state, so a 1M-state limit costs about 1.2 GB and under 1 s per update.
+
+**Corpus bench, native belief** (`out/obscuro/bench_repro/p2-native-*`)
+
+| Limit | Decisions | Stops (`ResourceLimit` / other) | Median stop ply | Median belief / prepare / search s | Median iterations |
+|---|---|---|---|---|---|
+| Python, 100k | 99 | 17 / 3 | 10 | 1.27 / 0.34 / 0.15 | 2 |
+| Native, 100k | 70 | 14 / 6 | 10 | 0.002 / 0.28 / 0.22 | 4 |
+| Native, 1M | 196 | 16 / 3 | 15 | 0.008 / 0.36 / 0.15 | 2 |
+
+- **Exact support is large on these fixture games:** 7–10M states in the early middlegame. No practical limit covers it. In live play against old Misty the beliefs stayed smaller (the 100k limit bound only at plies 36–56).
+- **Next bottleneck: `prepare`.** Median 0.28–0.36 s, mostly 256 single Stockfish root evaluations (median evaluator time 0.15–0.20 s per decision). At a 0.5 s budget that leaves 2–4 solver iterations; at the paper's 5 s it is minor.
+- **Crash for Jesus (`UndefinedBlueprintValue`):** "Opponent root has zero counterfactual reach" (`analysis/obscuro_partial.py:318`) fires at White's second decision in 1–6 of 10 White replays per run. The count varies because the first search is timing-dependent. It happens when the recorded opponent move lands in a root the previous blueprint gave zero counterfactual reach, the zero-CF root case his runbook lists as unsupported. In live play it would crash the bot.
+
+**Evaluator: lean UCI client.**
+- `ChessEvaluator` now uses Misty's lean UCI client instead of python-chess's asyncio engine. The client gained `id` and `configure()`.
+- Values are identical over the same ordered single and MultiPV query sequence: new test in `vendor/misty/tests/test_leaf_eval_semantics.py`, passing on SF14 and SF19.
+- A single depth-1 evaluation drops from 1.18 ms to 0.36 ms, so the 256 root evaluations per decision fall from about 0.40 s to 0.17 s.
+
+**Search-loop profile** (game 0000 Black first decision, 3 s budget, 1 worker): 33 iterations, about 48 ms each without the profiler.
+
+| Share of the loop | What |
+|---|---|
+| ~45% expansion | `ChessExpander` builds ~21 children per expansion in Python chess (`_advance_history`: FEN parse, both observations, outcome). Stockfish MultiPV is only ~7 ms. |
+| ~30% selection and snapshots | Exact `fractions.Fraction` arithmetic in `_conditional`, `freeze_blueprint` and the gadget rebind: 311k Fraction operations in 33 iterations. |
+| ~25% solver | The native frozen pass is ~7 ms; the rest is rebinding Python snapshots. |
+
+- **Remaining cost is outside the belief and evaluator.** Pure Python chess and exact rationals in the growing search cost two to three orders of magnitude of throughput relative to the paper (about 1M nodes in 5 s).
+- **Options:**
+  - *Native child construction:* the Rust referee core above can build children and observations natively, about 2× per iteration.
+  - *Floats and a native growing search:* moving the loop to floating point in a native implementation is a design decision with Jesus, since it replaces his exact-rational reference arithmetic on the live path.
+
 ## Jesus (J1–J4)
 
 To be filled by Jesus: KLUSS, persistent blueprint, gifts and gadgets, purification.

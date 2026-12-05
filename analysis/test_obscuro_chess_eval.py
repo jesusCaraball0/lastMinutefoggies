@@ -33,7 +33,7 @@ class EvaluatorTests(unittest.TestCase):
     def test_parent_multipv_cached_with_paper_scale(self):
         e = self.make()
         self.assertEqual(e._eval.kwargs['tanh_scale_cp'], 600)
-        self.assertFalse(e._eval.kwargs['use_lean'])
+        self.assertTrue(e._eval.kwargs['use_lean'])  # byte-identical lean UCI client (perf fix 4)
         a = e.children(FowBoard(), True)
         self.assertEqual(len(a), 20)
         self.assertEqual(set(a.values()), {Fraction(1, 4)})

@@ -104,10 +104,12 @@ def main():
         from bots.obscuro_native.arena import main as run_reproduction
         stockfish = os.environ.get("FOW_STOCKFISH", str(ROOT / "out/external/stockfish14/src/stockfish"))
         telemetry = args.telemetry or str(ROOT / "out/obscuro/repro" / (str(os.getpid()) + ".jsonl"))
-        state_limit = args.belief_cap if args.belief_cap is not None else int(os.environ.get("FOW_BELIEF_EXACT_LIMIT", "100000"))
+        configured_limit = os.environ.get("FOW_BELIEF_EXACT_LIMIT")
+        state_limit = args.belief_cap if args.belief_cap is not None else (int(configured_limit) if configured_limit else None)
+        state_args = [] if state_limit is None else ["--max-states", str(state_limit)]
         return run_reproduction([
             "--stockfish", stockfish, "--seed", str(args.seed), "--search-seconds", str(args.budget),
-            "--workers", str(args.repro_workers), "--max-states", str(state_limit),
+            "--workers", str(args.repro_workers), *state_args,
             "--max-nodes", str(args.repro_max_nodes), "--evaluator-fallback", args.repro_evaluator_fallback,
             "--telemetry", telemetry])
     if args.value_checkpoint and not 0 < args.value_weight <= 1:

@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / 'vendor/misty/src'))
 
 REFERENCE = ('oracle', 'kluss', 'reuse', 'resolve', 'maxmargin', 'commit')
 INTEGRATION = ('native_parity', 'native_adapter', 'chess_game', 'live', 'chess_eval',
-               'partial', 'growing', 'growing_commit', 'promotion', 'state_belief', 'workers', 'incremental_live')
+               'partial', 'growing', 'growing_commit', 'promotion', 'state_belief', 'native_belief', 'workers', 'incremental_live')
 
 
 def main():

@@ -51,9 +51,11 @@ def _view(value):
 def _infoset(player, private):
     # The hash receives only this player's entire private observation/action
     # sequence, never the FEN, world ID, opponent actions or opponent evidence.
-    encoded = json.dumps([(e.kind, e.value) for e in private.events],
-                         separators=(",", ":")).encode()
-    return "chess-info/%s/%s" % (player, hashlib.sha256(encoded).hexdigest())
+    # Same digest as sha256(json.dumps([(kind, value), ...])), computed
+    # incrementally from the cached prefix state (see PrivateHistory.sha_prefix).
+    state = private.sha_prefix().copy()
+    state.update(b"]")
+    return "chess-info/%s/%s" % (player, state.hexdigest())
 
 
 @dataclass(frozen=True)

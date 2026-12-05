@@ -24,6 +24,7 @@ shakmaty = "0.27"
 rayon = "1.10"
 rustc-hash = "2"
 dashmap = "6"
+sha2 = "0.10"
 mimalloc = { version = "0.1", default-features = false }
 
 [profile.release]

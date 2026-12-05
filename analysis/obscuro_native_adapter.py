@@ -183,18 +183,20 @@ class _PredictiveRM:
         self.regret = [0.0] * len(self.actions)
         self.last = [0.0] * len(self.actions)
 
-    def policy(self):
+    def policy_float(self):
         positive = [max(0.0, a+b) for a, b in zip(self.regret, self.last)]
         total = sum(positive)
-        values = [p/total for p in positive] if total else [1/len(positive)] * len(positive)
-        return _simplex(self.actions, values)
+        return [p/total for p in positive] if total else [1/len(positive)] * len(positive)
+
+    def policy(self):
+        return _simplex(self.actions, self.policy_float())
 
     def update(self, utilities):
         utilities = tuple(map(float, utilities))
         if len(utilities) != len(self.actions) or any(not math.isfinite(v) for v in utilities):
             raise ValueError("Finite utility per root action required")
-        policy = self.policy()
-        expected = sum(float(policy[a])*v for a, v in zip(self.actions, utilities))
+        policy = self.policy_float()
+        expected = sum(p*v for p, v in zip(policy, utilities))
         self.last = [v-expected for v in utilities]
         self.regret = [max(0.0, z+r) for z, r in zip(self.regret, self.last)]
 

@@ -1,0 +1,45 @@
+{
+  "players": [
+    {
+      "label": "obscuro-repro (Rust tree, 5s)",
+      "type": "command",
+      "argv": [
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "python",
+        "-u",
+        "{root}/bots/misty/arena.py",
+        "--profile",
+        "obscuro-repro",
+        "--budget",
+        "5",
+        "--belief-cap",
+        "exact",
+        "--seed",
+        "{seed}"
+      ]
+    },
+    {
+      "label": "misty v1.6 original seeding (5s)",
+      "type": "command",
+      "argv": [
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "FOW_MISTY_LEGACY_SEED=1",
+        "RAYON_NUM_THREADS=1",
+        "OMP_NUM_THREADS=1",
+        "python",
+        "-u",
+        "{root}/bots/misty/arena.py",
+        "--profile",
+        "v1.6",
+        "--budget",
+        "5",
+        "--belief-cap",
+        "500000",
+        "--seed",
+        "{seed}"
+      ]
+    }
+  ]
+}

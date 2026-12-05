@@ -18,18 +18,19 @@ export FOW_STOCKFISH="$PWD/out/external/stockfish14/src/stockfish"
 export FOW_REQUIRE_RUST=1
 
 python referee.py --trusted-local \
-  --white 'python -u bots/misty/arena.py --profile obscuro-repro --budget 5 --belief-cap exact --seed 1 --repro-evaluator-fallback material' \
+  --white 'python -u bots/misty/arena.py --profile obscuro-repro --budget 5 --belief-cap exact --seed 1' \
   --black 'python -u uniform_random.py --seed 2' \
   --base-time 180 --increment 2 --max-plies 80 --output out/smoke/obscuro-repro.json
 ```
 
 `python` must be the interpreter containing the rebuilt extension; activate the
 appropriate environment first. `obscuro-repro` defaults to **one solver and two
-expanders**, 256 root supplementation, a two-million-node safety limit and a
-100k-state exact-belief resource limit. Limits raise/report resource exhaustion;
-no feasible support is silently truncated. `FOW_BELIEF_EXACT_LIMIT` configures
-the default state resource limit; an integer `--belief-cap` is also a fail-fast
-state limit for this profile. Historical v1.6 keeps its original cap semantics.
+expanders**, 256 root supplementation, a two-million-node safety limit. `--belief-cap exact` enumerates the full
+feasible belief without an arbitrary state-count cap. An explicit
+`FOW_BELIEF_EXACT_LIMIT` or integer `--belief-cap` can impose an optional
+fail-fast resource limit; it never silently truncates support. The former
+100,000-state default was an engineering safeguard, not a paper requirement,
+and has been removed. Historical v1.6 keeps its original cap semantics.
 
 `--repro-workers 1` selects the deterministic sequential reference schedule.
 `--repro-max-nodes` changes the explicit memory safety bound. The direct driver
@@ -37,9 +38,11 @@ at `bots/obscuro_native/arena.py` exposes the same incremental mode and addition
 experiment controls. The older full-layer development path remains available
 as `--search-mode layered`; it is not the default.
 
-The `material` flag is an **explicit evaluator deviation** for FoW-only children
-missing from orthodox Stockfish MultiPV. Omit it to use strict failure on missing
-scores. This profile uses no learned fallback, opening book or king/material
+Referee-terminal children use exact game utility. Surviving FoW-only castling
+children use an explicitly counted extra SF14 depth-one query at the child; the
+paper does not specify this interface case. Other missing scores fail by default.
+The optional `--repro-evaluator-fallback material` is a diagnostic deviation,
+not the reproduction setting. This profile uses no learned fallback, opening book or king/material
 move veto. SF14/network hashes, all three evaluators' counters, actual root mode,
 last policy, proposal/commit, worker publication/overruns and resource status
 are in JSONL telemetry (`--telemetry PATH`; otherwise `out/obscuro/repro/PID.jsonl`).
@@ -129,3 +132,28 @@ start. Newly sampled first-turn states use `min(leaf_eval, public_start_eval)`;
 no fabricated previous value is substituted. Two targeted regressions cover
 both colours. The earlier plain-initial-game branch is no longer selected by
 the reproduction driver.
+
+### Full-game timeout correction
+
+The former failing seed and both-colour controls now complete naturally at
+120+1 clocks, 0.5-second search, strict SF14 and uncapped exact belief: three
+wins, no failures. The former failing game takes 32 plies / 110.031 seconds
+wall. Eleven focused state-belief/live-session tests pass.
+
+The search deadline covers search, not exact belief construction before it.
+The referee charges both. Enumeration is now substantially cheaper, but its
+worst-case growth remains unbounded; no global clock guarantee or emergency
+fallback is claimed. [Full report](obscuro_timeout_fix.md). This supersedes the
+earlier 12-ply-only reliability status. Full ablations and reproducing published
+win rates are follow-up research, not completion gates.
+
+### Five-second performance measurement
+
+The [paper-configured check](obscuro_performance_20261204.md) is delivered:
+19 decisions across three sequential cases, including five with 256 roots.
+Mean choose() 5.127s, mean tree 1,861 nodes, peak actor RSS 231.7MiB excluding SF
+children; no worker errors, fallback or resource hits. The256-root subset
+reaches only 2–3 plies maximum depth. Timing/depth/infoset definitions and sample
+limitations are in the report. Computational parity is not established; the
+profile points to Python history/value/policy/snapshot overhead around the
+native solver. This supersedes the earlier unmeasured five-second status.

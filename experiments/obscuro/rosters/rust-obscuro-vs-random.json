@@ -1,0 +1,15 @@
+{
+  "players": [
+    {
+      "label": "obscuro-repro (Rust tree, 1s)",
+      "type": "command",
+      "argv": ["env", "FOW_REQUIRE_RUST=1", "python", "-u", "{root}/bots/misty/arena.py",
+               "--profile", "obscuro-repro", "--budget", "1", "--belief-cap", "exact", "--seed", "{seed}"]
+    },
+    {
+      "label": "random mover",
+      "type": "command",
+      "argv": ["python", "-u", "{root}/bots/random_mover/arena.py", "--seed", "{seed}"]
+    }
+  ]
+}

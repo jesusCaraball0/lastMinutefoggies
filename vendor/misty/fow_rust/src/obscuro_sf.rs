@@ -489,6 +489,8 @@ pub(crate) struct SfEval {
     pub(crate) fallback_count: u64,
     pub(crate) castling_child_queries: u64,
     pub(crate) upstream_failures: u64,
+    /// Wall seconds inside Stockfish round trips (telemetry only).
+    pub(crate) sf_seconds: f64,
 }
 
 impl SfEval {
@@ -505,6 +507,7 @@ impl SfEval {
             fallback_count: 0,
             castling_child_queries: 0,
             upstream_failures: 0,
+            sf_seconds: 0.0,
         })
     }
 
@@ -522,7 +525,10 @@ impl SfEval {
         if let Some(c) = self.children_cache.get(&key) {
             return Ok(c.clone());
         }
-        let raw = self.client.children_eval(&fen_for_uci(fen), n)?;
+        let t = std::time::Instant::now();
+        let raw = self.client.children_eval(&fen_for_uci(fen), n);
+        self.sf_seconds += t.elapsed().as_secs_f64();
+        let raw = raw?;
         let out: HashMap<String, f64> = raw
             .into_iter()
             .map(|(m, (k, v))| (m, lean_value(&k, v, board.turn, perspective)))
@@ -540,7 +546,10 @@ impl SfEval {
         if let Some(v) = self.eval_cache.get(&key) {
             return Ok(*v);
         }
-        let v = match self.client.single_eval(&fen_for_uci(fen))? {
+        let t = std::time::Instant::now();
+        let single = self.client.single_eval(&fen_for_uci(fen));
+        self.sf_seconds += t.elapsed().as_secs_f64();
+        let v = match single? {
             None => 0.0,
             Some((k, val)) => lean_value(&k, val, board.turn, perspective),
         };

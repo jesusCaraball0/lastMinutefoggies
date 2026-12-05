@@ -163,7 +163,11 @@ class IncrementalChessSession:
     def _native_evaluators(self):
         from analysis.obscuro_native_tree import evaluator_for
         if getattr(self, '_tree_evaluators', None) is None:
-            self._tree_evaluators = [evaluator_for(self.evaluator) for _ in range(2)]
+            # Expander threads, one pinned SF14 process each (arena bots get 2 cores).
+            count = int(os.environ.get('OBSCURO_EXPANDERS', '2'))
+            if count < 1:
+                raise ValueError('OBSCURO_EXPANDERS must be at least 1')
+            self._tree_evaluators = [evaluator_for(self.evaluator) for _ in range(count)]
         return self._tree_evaluators
 
     def reset_blueprint(self):

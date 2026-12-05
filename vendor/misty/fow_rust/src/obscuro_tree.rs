@@ -1092,10 +1092,19 @@ impl TreeState {
 
     /// One Figure 10 solver iteration (NativeGrowingSearch.step(receipt=False)).
     fn step(&mut self, eng: &mut EqEngine) -> PyResult<()> {
+        self.half_step(eng, 0)?;
+        let values = self.half_step(eng, 1)?;
+        self.finish_step(values)
+    }
+
+    /// One player's pass of an iteration. The threaded search publishes
+    /// finished expansions between the two halves, so expanders wait at most
+    /// one pass for new work (the paper's solver never blocks expansion).
+    fn half_step(&mut self, eng: &mut EqEngine, player: u8) -> PyResult<Vec<f64>> {
         let weights = self.root_weights();
         let ones = vec![1.0; self.roots.len()];
-        let mut values = Vec::new();
-        for player in 0..2u8 {
+        let values;
+        {
             let pw = if player == 0 || self.plain { &weights } else { &ones };
             let checked = self.iteration % 64 == 0;
             let fast = !checked && self.fast_pass && eng.kluss_keep.is_none();
@@ -1132,6 +1141,10 @@ impl TreeState {
                 eng.frozen_pass_trusted(self.roots.clone(), true, player == 0, pw.clone())?
             };
         }
+        Ok(values)
+    }
+
+    fn finish_step(&mut self, values: Vec<f64>) -> PyResult<()> {
         if !self.plain {
             let margins: Vec<f64> = values.iter().zip(&self.groups).map(|(v, g)| v + g.alternate).collect();
             self.rms.update(&margins).map_err(PyValueError::new_err)?;
@@ -1707,6 +1720,7 @@ struct Loop<'a> {
     player: u8,
     ema_expand: f64,
     last_step: f64,
+    workers: usize,
 }
 
 impl Loop<'_> {
@@ -1768,13 +1782,16 @@ impl Loop<'_> {
         let target = if self.p.target > 0 {
             self.p.target
         } else if self.ema_expand > 0.0 {
-            (2 + (2.0 * self.last_step / self.ema_expand).ceil() as usize).clamp(4, max_inflight())
+            // Enough work for every expander until the next service, with
+            // half again as slack for slow expansions.
+            let per = 1.5 * self.last_step / self.ema_expand;
+            (2 + (per * self.workers as f64).ceil() as usize).clamp(4, max_inflight())
         } else {
             4
         };
         let t = Instant::now();
         let mut tries = 0;
-        while self.inflight.len() < target && self.st.status.attempts < self.p.max_attempts && tries < 2 * target {
+        while self.inflight.len() < target && self.st.status.attempts < self.p.max_attempts && tries < 4 * target {
             tries += 1;
             self.st.status.attempts += 1;
             let player = self.player;
@@ -1830,7 +1847,17 @@ impl Loop<'_> {
 
     fn solve_once(&mut self, joined: bool) -> PyResult<()> {
         let t = Instant::now();
-        self.st.step(self.eng)?;
+        self.st.half_step(self.eng, 0)?;
+        let first = t.elapsed().as_secs_f64();
+        self.st.status.step_seconds += first;
+        // Selection reads the last completed iteration's root margins.
+        if !joined && self.st.iteration > 0 {
+            self.last_step = first;
+            self.service();
+        }
+        let t = Instant::now();
+        let values = self.st.half_step(self.eng, 1)?;
+        self.st.finish_step(values)?;
         self.last_step = t.elapsed().as_secs_f64();
         self.st.status.step_seconds += self.last_step;
         let now = self.elapsed();
@@ -2487,6 +2514,7 @@ impl ObscuroTree {
                 }
             }
         }
+        let sf_before: f64 = evals.iter().map(|e| e.sf_seconds).sum();
         let mut eng = take_engine(engine);
         // Size the node arrays for the cap once: letting a Vec double past it
         // would leave up to half of a 1M+ element array unused.
@@ -2514,6 +2542,7 @@ impl ObscuroTree {
             let mut handles = Vec::new();
             let mut spare = Vec::new();
             let start_threads = elapsed0 < expand_until;
+            let n_workers = evals.len().max(1);
             for (i, ev) in evals.into_iter().enumerate() {
                 if !start_threads {
                     spare.push(ev);
@@ -2539,6 +2568,7 @@ impl ObscuroTree {
                 player: 0,
                 ema_expand: 0.0,
                 last_step: 0.0,
+                workers: n_workers,
             };
             let r = lp.run();
             if !lp.handles.is_empty() {
@@ -2549,6 +2579,7 @@ impl ObscuroTree {
         });
         put_engine(engine, eng);
         self.st.native_index = None;
+        let sf_seconds = evals.iter().map(|e| e.sf_seconds).sum::<f64>() - sf_before;
         for (ev, x) in evaluators.iter().zip(evals) {
             ev.borrow_mut().inner = Some(x);
         }
@@ -2569,6 +2600,7 @@ impl ObscuroTree {
         d.set_item("late_publications", s.late_publications)?;
         d.set_item("deadline_overrun_seconds", s.deadline_overrun_seconds)?;
         d.set_item("expand_seconds", s.expand_seconds)?;
+        d.set_item("sf_seconds", sf_seconds)?;
         d.set_item("publish_seconds", s.publish_seconds)?;
         d.set_item("select_seconds", s.select_seconds)?;
         d.set_item("step_seconds", s.step_seconds)?;

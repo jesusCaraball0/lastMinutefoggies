@@ -26,6 +26,7 @@ try:
     pr = cProfile.Profile(); pr.enable()
     r = s.choose(b, [m.uci() for m in legal], iterations=10_000_000, budget_seconds=a.budget)
     pr.disable()
+    pr.dump_stats('/tmp/obscuro_profile.out')
     print('belief', len(b.histories), 'nodes', r.model_nodes, 'iters', r.iterations)
     pstats.Stats(pr).sort_stats('tottime').print_stats(a.top)
     pstats.Stats(pr).sort_stats('cumtime').print_stats(a.top)

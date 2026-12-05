@@ -300,6 +300,34 @@ def _sample(actions, weights, rng):
     return actions[-1]
 
 
+class _NewSet(set):
+    """Figure 11's New set, also indexed by parent so marking walks groups."""
+    def __init__(self, items, parents):
+        super().__init__()
+        self.parents, self.groups = parents, {}
+        for h in items:
+            self.add(h)
+
+    def add(self, h):
+        if h not in self:
+            super().add(h)
+            self.groups.setdefault(self.parents.get(h), set()).add(h)
+
+    def discard(self, h):
+        if h in self:
+            super().discard(h)
+            parent = self.parents.get(h)
+            kids = self.groups[parent]
+            kids.discard(h)
+            if not kids:
+                del self.groups[parent]
+
+    def remove(self, h):
+        if h not in self:
+            raise KeyError(h)
+        self.discard(h)
+
+
 class _LazyPolicy(dict):
     """Current float policy fetched per infoset on first use (one pass only)."""
     def __init__(self, search):
@@ -453,7 +481,7 @@ class NativeGrowingSearch:
                 raise ValueError('Invalid initial behavioral policy')
             for i, action in enumerate(labels):
                 self.engine.seed_regret(self.infosets[key], i, float(policy[action]))
-        self.new = set(self.active)
+        self.new = _NewSet(self.active, self._parents)
         self._fpolicy = None  # float current policy cache, invalidated by passes/publication
         self._fvalue = {h: float(n.value_us) for h, n in self.nodes.items()
                         if n.role in ('leaf', 'terminal')}
@@ -612,7 +640,31 @@ class NativeGrowingSearch:
                     result = (actor == player or policy[(actor, n.infosets[actor])][action] > 0) and ok(parent)
             reached[h] = result
             return result
-        for h in [h for h in self.new if ok(h)]:
+        # Group New nodes by parent: one memoized ancestor check per parent,
+        # then a cheap per-edge test (most New nodes are siblings).
+        groups = self.new.groups if isinstance(self.new, _NewSet) else None
+        if groups is None:
+            groups = {}
+            for h in self.new:
+                groups.setdefault(self._parents.get(h), set()).add(h)
+        seen = []
+        for parent, kids in groups.items():
+            if parent is None:
+                seen.extend(h for h in kids if start.get(h, 0) > 0)
+                continue
+            if not ok(parent):
+                continue
+            n = self.nodes[parent]
+            if n.role == 'chance':
+                seen.extend(h for h in kids if edge[h][1] > 0)
+                continue
+            actor = 0 if n.role == 'us' else 1
+            if actor == player:
+                seen.extend(kids)
+            else:
+                sigma = policy[(actor, n.infosets[actor])]
+                seen.extend(h for h in kids if sigma[edge[h][0]] > 0)
+        for h in seen:
             self.new.discard(h)
 
     def _mark_seen_full(self, player, weights, policy):

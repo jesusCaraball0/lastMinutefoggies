@@ -26,8 +26,18 @@ class PrivateEvent:
             raise ValueError("Private evidence must be an observation or own-action token")
 
 
+_JSON_SAFE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789?-/_.")
+
+
 def _event_json(event, index):
-    return (("," if index else "") + json.dumps((event.kind, event.value), separators=(",", ":"))).encode()
+    # Byte-identical to json.dumps((kind, value), separators=(",", ":")) for
+    # values that need no escaping (board observations, UCI, game-over token).
+    value = event.value
+    if _JSON_SAFE.issuperset(value):
+        body = '["%s","%s"]' % (event.kind, value)
+    else:
+        body = json.dumps((event.kind, value), separators=(",", ":"))
+    return (("," if index else "") + body).encode()
 
 
 @dataclass(frozen=True)

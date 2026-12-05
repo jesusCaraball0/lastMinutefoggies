@@ -147,6 +147,7 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 8a: bulk unbuffered UCI reads | 10,859 | 10,586 | 846 | 521 | 284.2 | 6.2 |
 | Fix 8: trusted native pass + undo-log publication | 9,723 | 9,367 | 839 | 498 | 250.6 | 6.6 |
 | Fix 9: Rust child generation, incremental infoset hash, audit checks off in live play | 14,042 | 14,173 | 970 | 664 | 378.4 | 6.4 |
+| Fix 10: New-marking grouped by parent; direct event JSON | 19,108 | 19,286 | 1,233 | 925 | 515.6 | 6.8 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -258,3 +259,17 @@ Python work:
   live session. They catch bugs in our code, not game facts. They remain on
   by default and in all tests (`strict=True`); set `OBSCURO_STRICT_AUDIT=1` to
   run them live. The action-label consistency and history-alias checks stay on.
+
+**Fix 10 (+36% nodes).** After fix 9, Figure 11's New-marking became the
+top cost: New nodes under zero-probability opponent actions stay New, and
+every solver pass re-walked each of them (about 1,600 nodes, 1.3 s per
+decision). The New set is now indexed by parent, so a pass does one memoized
+reachability check per parent and one cheap per-edge test for its New
+children. The result is identical to the whole-tree reference (existing
+equivalence test). Event JSON for the infoset hash is now formatted directly
+when no escaping is needed (byte-identical, checked).
+
+The time per decision (choose) is now about 7.4 s for a 5 s search budget.
+The post-search exact audit (snapshot, `evaluate_partial`,
+`freeze_blueprint`, fingerprints) and the next turn's setup scale with tree
+size, which is the next target.

@@ -756,10 +756,14 @@ impl TreeState {
 
     /// NativeGrowingSearch.publish_expansion (non-strict).
     fn publish(&mut self, eng: &mut EqEngine, h: u32, kids: Vec<ChildOut>) -> Result<Published, String> {
+        self.publish_as(eng, h, kids, false)
+    }
+
+    fn publish_as(&mut self, eng: &mut EqEngine, h: u32, kids: Vec<ChildOut>, initial: bool) -> Result<Published, String> {
         if self.nodes[h as usize].role != LEAF {
             return Ok(Published::Duplicate);
         }
-        if self.is_new[h as usize] {
+        if self.is_new[h as usize] && !initial {
             return Err("Solver must first visit a newly added boundary".into());
         }
         if self.nodes.len() + kids.len() > self.max_nodes {
@@ -830,7 +834,6 @@ impl TreeState {
         let parent = &mut self.nodes[h as usize];
         parent.role = if actor == 0 { US } else { OPP };
         parent.children = ids;
-        parent.payload = None;
         self.revision += 1;
         // Payloads are not needed in the log (Python rebuilds records).
         let kids = kids.into_iter().map(|mut c| { c.payload = None; c }).collect();
@@ -1054,6 +1057,97 @@ impl TreeState {
         out.current = current;
         out.active = (0..n as u32).filter(|&h| active[h as usize]).collect();
         Ok(out)
+    }
+
+    fn blank(perspective: bool, max_nodes: usize, rng: Mt19937) -> TreeState {
+        TreeState {
+            nodes: Vec::new(), is_new: Vec::new(), new_groups: FxHashMap::default(),
+            intern: FxHashMap::default(), next_iset: 0, added_infosets: Vec::new(),
+            labels: FxHashMap::default(), frontier: Vec::new(), roots: Vec::new(), plain: false,
+            plain_weights: Vec::new(), groups: Vec::new(),
+            rms: RootRms { r: Vec::new(), last: Vec::new(), mm_r: Vec::new(), mm_last: Vec::new() },
+            root_stats: Stats::new(0), stats: FxHashMap::default(), last_margins: Vec::new(),
+            last_values: Vec::new(), iteration: 0, revision: 0, perspective, max_nodes, rng,
+            log: Vec::new(), log_cursor: 0, info_strs: Vec::new(), info_ids: FxHashMap::default(),
+            timed: Vec::new(), status: Status::default(),
+        }
+    }
+
+    fn record_of(&self, h: u32) -> Option<(String, Vec<(String, bool, u64, Option<u8>)>)> {
+        let p = self.nodes[h as usize].payload.as_ref()?;
+        let mut keys = Vec::new();
+        let mut cur = p.chain.as_ref();
+        while let Some(c) = cur {
+            keys.push((c.key.placement.clone(), c.key.turn, c.key.rights, c.key.ep));
+            cur = c.prev.as_ref();
+        }
+        keys.reverse();
+        Some((p.fen.clone(), keys))
+    }
+
+    /// Copy old subtree `h` (NativeGrowingSearch._compile semantics) into self.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_from(&mut self, old: &TreeState, oe: &EqEngine, ne: &mut EqEngine, h: u32, parent: u32,
+                 slot: u32, seeded: &mut std::collections::HashSet<u32>) -> PyResult<(u32, u32)> {
+        let on = &old.nodes[h as usize];
+        let info = [self.info_id(&old.info_strs[on.info[0] as usize]), self.info_id(&old.info_strs[on.info[1] as usize])];
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(TNode { native: 0, parent, slot, role: on.role, actor: on.actor, iset: 0,
+                                children: Vec::new(), probs: on.probs.clone(), payload: on.payload.clone(), info });
+        self.is_new.push(false);
+        let v = oe.nodes[on.native as usize].leaf_value;
+        let (native, iset) = match on.role {
+            TERMINAL => (ne.add_node(true, true, v, v, 0), 0),
+            LEAF => {
+                let iset = self.intern(on.actor, &old.info_strs[on.info[on.actor as usize] as usize]);
+                (ne.add_node(on.actor == 0, false, v, 0.0, iset), iset)
+            }
+            US | OPP => {
+                let iset = self.intern(on.actor, &old.info_strs[on.info[on.actor as usize] as usize]);
+                let native = ne.add_node(on.actor == 0, false, 0.0, 0.0, iset);
+                let mut kids = Vec::new();
+                let mut natives = Vec::new();
+                for (i, &c) in on.children.iter().enumerate() {
+                    let (ci, cn) = self.copy_from(old, oe, ne, c, idx, i as u32, seeded)?;
+                    kids.push(ci);
+                    natives.push(cn);
+                }
+                ne.link_children(native, (0..kids.len() as u32).collect(), natives)?;
+                if let Some(l) = old.labels.get(&on.iset) {
+                    if let Some(existing) = self.labels.get(&iset) {
+                        if existing != l {
+                            return Err(PyValueError::new_err("retained infoset has inconsistent actions"));
+                        }
+                    }
+                    self.labels.insert(iset, l.clone());
+                }
+                if seeded.insert(iset) {
+                    // Warm start from the old profile (NativeGrowingSearch seeds
+                    // retained infosets from the previous policy).
+                    for (i, p) in oe.strategy_n(on.iset, kids.len()).into_iter().enumerate() {
+                        ne.seed_regret(iset, i as u32, p);
+                    }
+                }
+                self.nodes[idx as usize].children = kids;
+                (native, iset)
+            }
+            _ => {
+                let mut kids = Vec::new();
+                let mut natives = Vec::new();
+                for (i, &c) in on.children.iter().enumerate() {
+                    let (ci, cn) = self.copy_from(old, oe, ne, c, idx, i as u32, seeded)?;
+                    kids.push(ci);
+                    natives.push(cn);
+                }
+                let native = ne.add_chance_node(on.probs.clone(), natives)?;
+                self.nodes[idx as usize].children = kids;
+                (native, 0)
+            }
+        };
+        let node = &mut self.nodes[idx as usize];
+        node.native = native;
+        node.iset = iset;
+        Ok((idx, native))
     }
 
     fn record_timed(&mut self, eng: &EqEngine, root: Option<(u32, usize)>, elapsed: f64) {
@@ -1571,14 +1665,157 @@ impl ObscuroTree {
     /// Carryover data for the next turn (see TreeState::retain). Errors:
     /// ValueError for incomplete groups (as the Python path).
     #[allow(clippy::type_complexity)]
-    fn retain(&self, engine: &Bound<'_, EqEngine>, our_info: &str, k: usize)
+    #[pyo3(signature = (engine, our_info, k, entries=true))]
+    fn retain(&self, engine: &Bound<'_, EqEngine>, our_info: &str, k: usize, entries: bool)
         -> PyResult<(Vec<u32>, Vec<u32>, Vec<(String, Vec<(u32, f64, f64, f64)>, f64, Vec<(String, String, f64, f64)>)>, Vec<(u32, u32, LogEntry)>)> {
         let r = self.st.retain(&engine.borrow(), our_info, k).map_err(PyValueError::new_err)?;
-        let entries = r.entries.iter().map(|&i| {
+        let entries = if !entries { Vec::new() } else { r.entries.iter().map(|&i| {
             let e = &self.st.log[i];
             (e.0, e.1, log_entry(e))
-        }).collect();
+        }).collect() };
         Ok((r.current, r.active, r.groups, entries))
+    }
+
+    /// Records (fen, position keys) of the given nodes, for state keys.
+    fn records_of(&self, nodes: Vec<u32>) -> Vec<Option<(String, Vec<(String, bool, u64, Option<u8>)>)>> {
+        nodes.into_iter().map(|h| self.st.record_of(h)).collect()
+    }
+
+    /// Build the next turn's tree natively: copy the retained subtrees under
+    /// the old profile into a fresh engine, then add new singleton roots.
+    /// Groups: retained (old frontier indices, chance) then new roots, each
+    /// with its alternate and alpha; every node starts New.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyo3(signature = (old_engine, new_engine, retained_groups, new_roots, perspective, max_nodes, rng_words, rng_index))]
+    fn next_turn(&self, old_engine: &Bound<'_, EqEngine>, new_engine: &Bound<'_, EqEngine>,
+                 retained_groups: Vec<(String, Vec<(u32, f64)>, f64, f64)>,
+                 new_roots: Vec<(String, Vec<(String, bool, u64, Option<u8>)>, Vec<(String, String)>, Vec<(String, String)>, f64, String, String, f64, f64)>,
+                 perspective: bool, max_nodes: usize, rng_words: Vec<u32>, rng_index: usize) -> PyResult<ObscuroTree> {
+        let oe = old_engine.borrow();
+        let mut ne = new_engine.borrow_mut();
+        let mut st = TreeState::blank(perspective, max_nodes, Mt19937::from_state(&rng_words, rng_index));
+        let mut seeded = std::collections::HashSet::new();
+        let mut groups = Vec::new();
+        for (info, chance, alternate, alpha) in retained_groups {
+            let mut rows = Vec::new();
+            for (h, p) in chance {
+                if h as usize >= self.st.nodes.len() {
+                    return Err(PyValueError::new_err("retained index outside tree"));
+                }
+                let (idx, _) = st.copy_from(&self.st, &oe, &mut ne, h, NONE, 0, &mut seeded)?;
+                rows.push((idx, p));
+            }
+            groups.push(Group { key: info, chance: rows, alternate, alpha });
+        }
+        for (fen, positions, e0, e1, value, i0, i1, alternate, alpha) in new_roots {
+            let mut chain: Option<Arc<Chain>> = None;
+            for (placement, turn, rights, ep) in positions {
+                chain = Some(Arc::new(Chain { key: PosKey { placement, turn, rights, ep }, prev: chain }));
+            }
+            let info = [st.info_id(&i0), st.info_id(&i1)];
+            let iset = st.intern(0, &i0);
+            let native = ne.add_node(true, false, value, 0.0, iset);
+            let idx = st.nodes.len() as u32;
+            st.nodes.push(TNode { native, parent: NONE, slot: 0, role: LEAF, actor: 0, iset, children: Vec::new(),
+                probs: Vec::new(), info,
+                payload: Some(Arc::new(Payload { fen, chain, private: [Priv::from_events(&e0), Priv::from_events(&e1)] })) });
+            st.is_new.push(false);
+            groups.push(Group { key: i1, chance: vec![(idx, 1.0)], alternate, alpha });
+        }
+        for g in &groups {
+            let probs: Vec<f64> = g.chance.iter().map(|(_, p)| *p).collect();
+            let natives: Vec<u32> = g.chance.iter().map(|(h, _)| st.nodes[*h as usize].native).collect();
+            st.roots.push(ne.add_chance_node(probs, natives)?);
+            st.frontier.extend(g.chance.iter().map(|(h, _)| *h));
+        }
+        let n = groups.len();
+        st.rms = RootRms { r: vec![[0.0; 2]; n], last: vec![[0.0; 2]; n], mm_r: vec![0.0; n], mm_last: vec![0.0; n] };
+        st.root_stats = Stats::new(n);
+        st.groups = groups;
+        for h in 0..st.nodes.len() as u32 {
+            st.add_new(h);
+        }
+        st.added_infosets.clear();
+        Ok(ObscuroTree { st, engine: None })
+    }
+
+    /// If no expanded decision has our infoset, expand (as initialization) the
+    /// first current boundary leaf. Returns whether an expansion happened.
+    fn expand_initial(&mut self, engine: &Bound<'_, EqEngine>, our_info: &str,
+                      evaluator: &Bound<'_, ObscuroSfEvaluator>) -> PyResult<bool> {
+        let Some(&our) = self.st.info_ids.get(our_info) else {
+            return Err(PyValueError::new_err("our infoset is not in the tree"));
+        };
+        if self.st.nodes.iter().any(|n| n.info[0] == our && n.role == US) {
+            return Ok(false);
+        }
+        let h = (0..self.st.nodes.len() as u32).find(|&h| {
+            let n = &self.st.nodes[h as usize];
+            n.info[0] == our && n.role == LEAF && n.actor == 0
+        }).ok_or_else(|| PyValueError::new_err("no current boundary to initialize"))?;
+        let payload = self.st.nodes[h as usize].payload.clone().ok_or_else(|| PyValueError::new_err("no record"))?;
+        let kids = {
+            let mut ev = evaluator.borrow_mut();
+            let e = ev.inner.as_mut().ok_or_else(|| PyValueError::new_err("closed evaluator"))?;
+            expand(&payload, self.st.perspective, e).map_err(PyRuntimeError::new_err)?
+        };
+        let mut eng = take_engine(engine);
+        let r = self.st.publish_as(&mut eng, h, kids, true);
+        put_engine(engine, eng);
+        match r.map_err(PyValueError::new_err)? {
+            Published::Done => Ok(true),
+            _ => Err(PyValueError::new_err("initial expansion exceeds the node limit")),
+        }
+    }
+
+    /// Everything the native decision needs: our root labels and current
+    /// probabilities, Resolve enter probabilities, Maxmargin policy, and the
+    /// previous-search expectation conditional on entry.
+    #[allow(clippy::type_complexity)]
+    fn decision_data(&self, engine: &Bound<'_, EqEngine>, our_info: &str)
+        -> PyResult<(Vec<String>, Vec<f64>, Vec<f64>, Vec<f64>, f64)> {
+        let eng = engine.borrow();
+        let iset = *self.st.intern.get(&(0, our_info.to_string()))
+            .ok_or_else(|| PyValueError::new_err("our infoset is not in the tree"))?;
+        let labels = self.st.labels.get(&iset).cloned()
+            .ok_or_else(|| PyValueError::new_err("our infoset is not expanded"))?;
+        let probs = eng.strategy_n(iset, labels.len());
+        let values = self.st.frontier_values(&eng);
+        let at: FxHashMap<u32, f64> = self.st.frontier.iter().copied().zip(values).collect();
+        let (mut num, mut den) = (0.0, 0.0);
+        if self.st.plain {
+            for (h, w) in self.st.frontier.iter().zip(&self.st.plain_weights) {
+                num += w * at[h];
+                den += w;
+            }
+        } else {
+            for (g, q) in self.st.groups.iter().zip(self.st.root_weights()) {
+                for (h, p) in &g.chance {
+                    num += p * q * at[h];
+                    den += p * q;
+                }
+            }
+        }
+        if den <= 0.0 {
+            return Err(PyValueError::new_err("Previous-search expectation needs positive continuation entry mass"));
+        }
+        let (enters, mm) = if self.st.plain { (Vec::new(), Vec::new()) } else { (self.st.rms.enter(), self.st.rms.maxmargin()) };
+        Ok((labels, probs, enters, mm, num / den))
+    }
+
+    /// (engine infoset, action labels) of our infoset, if it is expanded.
+    fn root_key(&self, our_info: &str) -> Option<(u32, Vec<String>)> {
+        let iset = *self.st.intern.get(&(0, our_info.to_string()))?;
+        Some((iset, self.st.labels.get(&iset)?.clone()))
+    }
+
+    fn group_keys(&self) -> Vec<String> {
+        self.st.groups.iter().map(|g| g.key.clone()).collect()
+    }
+
+    #[getter]
+    fn plain(&self) -> bool {
+        self.st.plain
     }
 
     fn take_infosets(&mut self) -> Vec<(u8, String, u32)> {

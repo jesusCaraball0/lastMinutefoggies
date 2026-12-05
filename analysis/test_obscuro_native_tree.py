@@ -463,3 +463,84 @@ class NativeFastDecision(unittest.TestCase):
 
     def test_audit(self):
         self.run_decisions(True)
+
+
+@unittest.skipUnless(HAVE, 'needs rebuilt fow_rust and FOW_STOCKFISH')
+class NativeRetentionAgainstPython(unittest.TestCase):
+    """Carryover from one real native search: the Rust knowledge-set subtree,
+    current histories and opponent root groups (chance, conditional value
+    minus reach gift, sequence reach) against the Python _retain on the
+    replayed, audited blueprint of the same search. Then a native next turn."""
+
+    def test_retention(self):
+        from unittest import mock
+        from fractions import Fraction
+        from referee import FowBoard, fow_moves, observation
+        from analysis.obscuro_chess_eval import ChessEvaluator
+        from analysis.obscuro_chess_game import _infoset
+        from analysis.obscuro_incremental_live import IncrementalChessSession
+        from analysis.obscuro_state_belief import ExactStateBelief
+        env = {'OBSCURO_NATIVE_TREE': '1', 'OBSCURO_NATIVE_AUDIT': '1'}
+        evaluator = ChessEvaluator(SF, fallback='material')
+        session = IncrementalChessSession(evaluator=evaluator, max_nodes=300000, seed=4, min_roots=16, workers=3)
+        rng = random.Random(4)
+        compared = 0
+        try:
+            board, belief = FowBoard(), ExactStateBelief.initial(True)
+            for turn in range(3):
+                with mock.patch.dict(os.environ, env):
+                    result = session.choose(belief, [m.uci() for m in fow_moves(board)],
+                                            iterations=10**6, budget_seconds=1.0)
+                board.push(chess_move(result.move))
+                belief = belief.advance(observation(board, True), own_action=result.move)
+                reply = rng.choice(sorted(m.uci() for m in fow_moves(board)))
+                board.push(chess_move(reply))
+                belief = belief.advance(observation(board, True))
+                tree, engine = session._tree, session._last_engine
+                our = _infoset(0, belief.current_private)
+                try:
+                    py = session._retain(session.saved, belief)
+                    py_error = None
+                except Exception as error:  # zero reach after a random reply
+                    py, py_error = None, error
+                try:
+                    current, active, groups, _ = tree.retain(engine, our, session.k, False)
+                    rs_error = None
+                except ValueError as error:
+                    rs_error = error
+                if py_error is not None or rs_error is not None:
+                    continue
+                nodes, _, _, _, _, py_groups, py_current = py
+                names = session._last_hist
+                self.assertEqual(sorted(names[i] for i in current), sorted(py_current))
+                self.assertEqual(sorted(names[i] for i in active), sorted(nodes))
+                rs = {}
+                for info, rows, cfv, path in groups:
+                    rows = sorted((names[h], c, u, o) for h, c, u, o in rows)
+                    norm = sum((Fraction(c)*Fraction(u) for _, c, u, _ in rows), Fraction(0))
+                    if not norm:
+                        rs = None
+                        break
+                    gift = sum((max(Fraction(0), Fraction(av)-Fraction(v)) for _, _, v, av in path), Fraction(0))
+                    rs[info] = (dict((h, float(Fraction(c)*Fraction(u)/norm)) for h, c, u, _ in rows),
+                                float(Fraction(cfv)/norm-gift), rows[0][3])
+                if rs is None:
+                    continue
+                self.assertEqual(set(rs), {g.infoset for g in py_groups})
+                for g in py_groups:
+                    chance, alternate, seq = rs[g.infoset]
+                    self.assertEqual(set(chance), set(g.histories))
+                    for h, p in g.chance:
+                        self.assertAlmostEqual(chance[h], float(p), places=9)
+                    self.assertAlmostEqual(alternate, float(g.alternate_us), places=9)
+                    self.assertAlmostEqual(seq, float(g.opponent_sequence_reach), places=9)
+                compared += 1
+            self.assertGreater(compared, 0)
+        finally:
+            session.close_native()
+            evaluator.close()
+
+
+def chess_move(uci):
+    import chess
+    return chess.Move.from_uci(uci)

@@ -154,6 +154,7 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 13: solver thread owns the tree (no shared lock for expanders) | 29,344 | 27,787 | 711 | 333 | 752.6 | 7.8 |
 | Fix 14: cached root-group keys, float publication, no redundant exact policy copy | 31,849 | 30,660 | 761 | 372 | 818.2 | 8.0 |
 | Rust tree (opt-in `OBSCURO_NATIVE_TREE=1`): native tree, solver + 2 expander threads, native C.8 commit; no carryover yet | 361,474 | 355,823 | 975 | 980 | 9,979 | 11.8 |
+| Rust tree with native carryover; now the default (`OBSCURO_NATIVE_TREE=0` restores the Python search) | 385,687 | 364,674 | 695 | 675 | 9,330 | 11.2 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -457,3 +458,30 @@ expansions, max depth 12.4, 4,273 acting infosets, 5.28 s per choose. Paper:
 1,070,552 nodes, 14,404 infosets, depth 10.7, on a 6-core desktop; this host
 has 4 vCPUs shared by the solver, two expander threads and two SF14
 processes.
+
+**Native carryover; the Rust tree is now the default.** The decided tree and
+its engine stay in Rust. Next turn, `ObscuroTree.retain` computes on the old
+tree, under its final profile and post-iterate root reach: our current
+histories, the k=2 knowledge set and its descendants, the complete opponent
+root groups with their conditional values minus reach gifts (C.3), within-J
+chance and sequence reach. Python builds the `RootGroup`s (exact Fractions of
+the native floats), samples the C.1 singleton roots from the belief as
+before, and computes alpha; `ObscuroTree.next_turn` then copies the retained
+subtrees into a fresh engine (the `_compile` construction, regrets seeded from
+the old profile, every node New) and adds the new roots. If retention is
+undefined (zero reach or an incomplete old group) the turn uses fresh roots
+only, keeping the previous value for alternates, like the Python fallback.
+Setup with up to 262k retained nodes is 0.05-0.66 s (Python: 5-33 s).
+`OBSCURO_NATIVE_TREE=0` restores the Python search and `OBSCURO_NATIVE_CARRY=0`
+turns native carryover off. A new test checks the native retention (current
+histories, retained subtree, group chance, alternates, sequence reach)
+against the Python `_retain` on the audited replay of the same real search.
+
+Benchmark (20 plies, default settings): 385,687 nodes per decision
+(256-root decisions 364,674), retained up to 262k nodes, 5.29 s per choose,
+peak RSS 1.6 GB. With `--carry` (blueprint kept even when the recorded move
+differs): 372,022 nodes, retention undefined on 2 of 9 later turns.
+Large retained trees make each solver pass slower: iterations fall to about
+120-280 when the tree has 400-490k nodes (about 1,000-1,650 on fresh trees).
+Faster passes are the next lever.
+

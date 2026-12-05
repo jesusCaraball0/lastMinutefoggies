@@ -458,6 +458,142 @@ fn history_cmp(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
+fn splitmix(x: &mut u64) -> u64 {
+    *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn pick(bb: u64, rng: &mut u64) -> Option<u32> {
+    let n = bb.count_ones() as u64;
+    if n == 0 {
+        return None;
+    }
+    let k = splitmix(rng) % n;
+    Bitboard(bb).into_iter().nth(k as usize).map(|s| s as u32)
+}
+
+/// Approximate recovery ("particle repair"), used only after the sampled
+/// belief has lost every state consistent with the observations: edit
+/// `child` so that `view` is exactly its observation. Visible squares take
+/// the observed contents; our pieces are never hidden; opponent pieces
+/// that the view shows replace same-role hidden ones, and opponent pieces
+/// the view contradicts move to random hidden squares (dropped if none fit).
+/// The result is consistent with the current observation, not necessarily
+/// with the whole history. None if the edit cannot match the view.
+fn repaired(child: &Pos, view: &[u8], persp: bool, rng: &mut u64) -> Option<Pos> {
+    let opp = !persp;
+    let mut n = child.clone();
+    let mut hidden = 0u64;
+    for (i, &c) in view.iter().enumerate() {
+        if c == b'?' {
+            hidden |= bit(i as u32);
+        }
+    }
+    let mut displaced: Vec<Role> = Vec::new();
+    let mut added: Vec<Role> = Vec::new();
+    for (i, &c) in view.iter().enumerate() {
+        if c == b'?' {
+            continue;
+        }
+        let i = i as u32;
+        let want = if c == b'-' { None } else { Some(Piece::from_char(c as char)?) };
+        let have = n.piece(i);
+        if have == want {
+            continue;
+        }
+        if let Some(p) = have {
+            if p.color == color(opp) {
+                displaced.push(p.role);
+            }
+        }
+        n.board.discard_piece_at(sq(i));
+        if let Some(p) = want {
+            n.board.set_piece_at(sq(i), p);
+            if p.color == color(opp) {
+                added.push(p.role);
+            }
+        }
+    }
+    // Our pieces are always visible; hidden squares our pawns attack are
+    // empty (an opponent piece there would be a visible capture target).
+    for s in Bitboard(n.occ(persp) & hidden) {
+        n.board.discard_piece_at(s);
+    }
+    let mut pawn_targets = 0u64;
+    for s in n.board.pawns() & Bitboard(n.occ(persp)) {
+        pawn_targets |= attacks::pawn_attacks(color(persp), s).0;
+    }
+    for s in Bitboard(n.occ(opp) & hidden & pawn_targets) {
+        if let Some(p) = n.board.remove_piece_at(s) {
+            displaced.push(p.role);
+        }
+    }
+    for role in added {
+        if let Some(k) = displaced.iter().position(|&r| r == role) {
+            displaced.swap_remove(k);
+        } else if let Some(s) = pick(n.occ(opp) & hidden & n.board.by_role(role).0, rng) {
+            n.board.discard_piece_at(sq(s));
+        }
+    }
+    // A hidden push square of our pawn holds an opponent piece (an empty one
+    // would be a visible move target); so does a hidden double-push square
+    // behind an empty single-push square.
+    let mut must = 0u64;
+    for s in n.board.pawns() & Bitboard(n.occ(persp)) {
+        let f = s as u32;
+        let Some(single) = (if persp { f.checked_add(8).filter(|&x| x < 64) } else { f.checked_sub(8) }) else { continue };
+        if hidden & bit(single) != 0 {
+            must |= bit(single);
+        } else if n.board.occupied().0 & bit(single) == 0 && (if persp { f / 8 == 1 } else { f / 8 == 6 }) {
+            let double = if persp { f + 16 } else { f - 16 };
+            if hidden & bit(double) != 0 {
+                must |= bit(double);
+            }
+        }
+    }
+    let fits = |role: Role, s: u32| role != Role::Pawn || bit(s) & (RANK_1 | RANK_8) == 0;
+    for role in displaced {
+        let empty = hidden & !n.board.occupied().0 & !pawn_targets;
+        let mut free = empty & must;
+        free &= if role == Role::Pawn { !(RANK_1 | RANK_8) } else { !0 };
+        if free == 0 {
+            free = empty & if role == Role::Pawn { !(RANK_1 | RANK_8) } else { !0 };
+        }
+        if let Some(s) = pick(free, rng) {
+            n.board.set_piece_at(sq(s), Piece { color: color(opp), role });
+        }
+    }
+    for s in Bitboard(must & !n.board.occupied().0) {
+        let s = s as u32;
+        let movable = Bitboard(n.occ(opp) & hidden & !must & !n.board.kings().0)
+            .into_iter().filter(|&f| fits(n.board.role_at(f).unwrap(), s)).fold(0u64, |a, f| a | bit(f as u32));
+        let role = match pick(movable, rng) {
+            Some(f) => n.board.remove_piece_at(sq(f)).unwrap().role,
+            None => if fits(Role::Pawn, s) { Role::Pawn } else { Role::Knight },
+        };
+        n.board.set_piece_at(sq(s), Piece { color: color(opp), role });
+    }
+    if (n.board.kings().0 & n.occ(persp)).count_ones() != 1 || (n.board.kings().0 & n.occ(opp)).count_ones() != 1 {
+        return None;
+    }
+    n.rights = n.clean_rights(n.rights);
+    if let Some(ep) = n.ep {
+        // Keep the ep square only if the double push it records is on the board.
+        let (pawn_sq, from_sq) = if n.white { (ep - 8, ep + 8) } else { (ep + 8, ep - 8) };
+        let mover = !n.white;
+        if n.board.occupied().0 & (bit(ep) | bit(from_sq)) != 0 || !n.is_piece(pawn_sq, mover, Role::Pawn) {
+            n.ep = None;
+        }
+    }
+    if n.observation(persp).as_bytes() != view || n.terminal(1) {
+        return None;
+    }
+    Some(n)
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PosHash {
     board: Board,
@@ -481,6 +617,44 @@ struct CState {
     pos: Pos,
     path: Box<[u16]>,
     rel: Box<[u32]>, // relevant repetition positions, chronological
+    fix: Option<Arc<Fix>>, // last repair along the path (None: plain replay)
+}
+
+/// A repair (see `repair`): after the first `depth` moves of the path the
+/// position is `pos`, not the replayed one; `prev` is the repair before it.
+struct Fix {
+    pos: Pos,
+    depth: usize,
+    prev: Option<Arc<Fix>>,
+}
+
+/// The position after `path` and the opponent's private history along it,
+/// as `_advance_history` builds it, honouring repairs.
+fn replay(path: &[u16], fix: &Option<Arc<Fix>>, opponent: bool) -> (Pos, Vec<(&'static str, String)>) {
+    let (mut pos, mut events, start) = match fix {
+        None => {
+            let p = Pos::start();
+            let ev = vec![("observation", p.observation(opponent))];
+            (p, ev, 0)
+        }
+        Some(f) => {
+            let (before, mut ev) = replay(&path[..f.depth - 1], &f.prev, opponent);
+            if before.white == opponent {
+                ev.push(("own_action", uci(decode(path[f.depth - 1]))));
+            }
+            ev.push(("observation", f.pos.observation(opponent)));
+            (f.pos.clone(), ev, f.depth)
+        }
+    };
+    for &c in &path[start..] {
+        let m = decode(c);
+        if pos.white == opponent {
+            events.push(("own_action", uci(m)));
+        }
+        pos = pos.push(m);
+        events.push(("observation", pos.observation(opponent)));
+    }
+    (pos, events)
 }
 
 /// Canonical multiset of repetition positions: sorted (id, count).
@@ -512,6 +686,7 @@ struct Candidate {
     path: Box<[u16]>,
     parent_rel: Vec<u32>, // already filtered by the child's castling rights
     key: PosKey,
+    fix: Option<Arc<Fix>>,
 }
 
 enum Step {
@@ -596,7 +771,7 @@ impl CourseStateBelief {
                         let mut path = Vec::with_capacity(parent.path.len() + 1);
                         path.extend_from_slice(&parent.path);
                         path.push(encode(m));
-                        out.push(Candidate { pos: child, path: path.into_boxed_slice(), parent_rel, key });
+                        out.push(Candidate { pos: child, path: path.into_boxed_slice(), parent_rel, key, fix: parent.fix.clone() });
                     }
                     Ok(out)
                 }).collect()
@@ -613,11 +788,11 @@ impl CourseStateBelief {
                     match merged.get_mut(&k) {
                         Some(prev) => {
                             if history_cmp(&c.path, &prev.path) == std::cmp::Ordering::Less {
-                                *prev = CState { pos: c.pos, path: c.path, rel };
+                                *prev = CState { pos: c.pos, path: c.path, rel, fix: c.fix };
                             }
                         }
                         None => {
-                            merged.insert(k, CState { pos: c.pos, path: c.path, rel });
+                            merged.insert(k, CState { pos: c.pos, path: c.path, rel, fix: c.fix });
                             if merged.len() > self.max_states {
                                 return Ok(Step::Limit);
                             }
@@ -643,7 +818,7 @@ impl CourseStateBelief {
         let pos = Pos::start();
         let table = Arc::new(RwLock::new(PosTable::default()));
         let id = table.write().unwrap().intern(pos.key());
-        let state = CState { pos, path: Box::new([]), rel: Box::new([id]) };
+        let state = CState { pos, path: Box::new([]), rel: Box::new([id]), fix: None };
         Ok(CourseStateBelief { perspective: perspective_white, max_states, turn_white: true,
                                states: vec![state], table, order: Default::default() })
     }
@@ -663,6 +838,95 @@ impl CourseStateBelief {
                 perspective: self.perspective, max_states: self.max_states, turn_white: !self.turn_white,
                 states, table: self.table.clone(), order: Default::default() })?.into_any(),
         })
+    }
+
+    /// Approximate recovery after this belief's successors under (view,
+    /// own_action) came out empty: the successors of parents (random order,
+    /// seeded) edited to match the view (see `repaired`), up to `target`
+    /// states. Their move paths stay the parents' paths plus the move, and
+    /// repetition history restarts at the repaired position. "empty" if no
+    /// edit matches.
+    #[pyo3(signature = (view, own_action, seed, target))]
+    fn repair(&self, py: Python<'_>, view: &str, own_action: Option<&str>, seed: u64, target: usize) -> PyResult<Py<PyAny>> {
+        if view.len() != 64 || !view.bytes().all(|c| b"?PNBRQKpnbrqk-".contains(&c)) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Expected the referee's 64-character private observation"));
+        }
+        let own_mv = match own_action {
+            Some(a) => Some(parse_uci(a).filter(|m| uci(*m) == a).ok_or_else(||
+                pyo3::exceptions::PyValueError::new_err("Canonical UCI own action required"))?),
+            None => None,
+        };
+        if (self.turn_white == self.perspective) != own_mv.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Own action is required exactly on our move transition"));
+        }
+        let persp = self.perspective;
+        let target = target.clamp(1, self.max_states);
+        let states = py.detach(|| {
+            let mut order: Vec<usize> = (0..self.states.len()).collect();
+            let mut r = seed ^ 0xD1B5_4A32_D192_ED03;
+            for i in (1..order.len()).rev() {
+                let j = (splitmix(&mut r) % (i as u64 + 1)) as usize;
+                order.swap(i, j);
+            }
+            let view_b = view.as_bytes();
+            let mut merged: FxHashMap<PosHash, CState> = FxHashMap::default();
+            for chunk in order.chunks(1024) {
+                let produced: Vec<Vec<(Pos, Box<[u16]>, Option<Arc<Fix>>)>> = chunk.par_iter().map(|&pi| {
+                    let parent = &self.states[pi];
+                    let mut rng = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ pi as u64;
+                    let moves = parent.pos.fow_moves();
+                    let moves: Vec<Mv> = match own_mv {
+                        Some(m) => if moves.contains(&m) { vec![m] } else { Vec::new() },
+                        None => moves,
+                    };
+                    let mut out = Vec::new();
+                    for m in moves {
+                        if let Some(p) = repaired(&parent.pos.push(m), view_b, persp, &mut rng) {
+                            let mut path = Vec::with_capacity(parent.path.len() + 1);
+                            path.extend_from_slice(&parent.path);
+                            path.push(encode(m));
+                            let fix = Some(Arc::new(Fix { pos: p.clone(), depth: path.len(), prev: parent.fix.clone() }));
+                            out.push((p, path.into_boxed_slice(), fix));
+                        }
+                    }
+                    out
+                }).collect();
+                for (p, path, fix) in produced.into_iter().flatten() {
+                    match merged.get_mut(&p.hash_key()) {
+                        Some(prev) => {
+                            if history_cmp(&path, &prev.path) == std::cmp::Ordering::Less {
+                                prev.path = path;
+                                prev.fix = fix;
+                            }
+                        }
+                        None => {
+                            merged.insert(p.hash_key(), CState { pos: p, path, rel: Box::new([]), fix });
+                        }
+                    }
+                }
+                if merged.len() >= target {
+                    break;
+                }
+            }
+            let mut states: Vec<CState> = merged.into_values().collect();
+            states.truncate(target);
+            states
+        });
+        if states.is_empty() {
+            return Ok("empty".into_pyobject(py)?.into_any().unbind());
+        }
+        let mut states = states;
+        {
+            let mut t = self.table.write().unwrap();
+            for st in states.iter_mut() {
+                st.rel = Box::new([t.intern(st.pos.key())]);
+            }
+        }
+        Ok(Py::new(py, CourseStateBelief {
+            perspective: self.perspective, max_states: self.max_states, turn_white: !self.turn_white,
+            states, table: self.table.clone(), order: Default::default() })?.into_any())
     }
 
     fn size(&self) -> usize {
@@ -741,18 +1005,8 @@ impl CourseStateBelief {
             (k.board_fen.clone(), k.white, k.rights, k.ep)
         }).collect();
         // Replay the representative path for the opponent's private history,
-        // exactly as _advance_history builds it.
-        let opponent = !self.perspective;
-        let mut pos = Pos::start();
-        let mut events = vec![("observation", pos.observation(opponent))];
-        for &c in s.path.iter() {
-            let m = decode(c);
-            if pos.white == opponent {
-                events.push(("own_action", uci(m)));
-            }
-            pos = pos.push(m);
-            events.push(("observation", pos.observation(opponent)));
-        }
+        // exactly as _advance_history builds it (from the last repair, if any).
+        let (_, events) = replay(&s.path, &s.fix, !self.perspective);
         Ok((history_string(&s.path), s.pos.fen(), positions, events))
     }
 }

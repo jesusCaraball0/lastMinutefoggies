@@ -55,9 +55,17 @@ workspace.
   or a missing Stockfish disable search for the rest of the game; the bot still
   plays legal moves.
 - **Belief recovery.** When a sampled belief loses every state, its exact replay
-  gets `min(12 s, clock/4)`. If that overruns, it resamples from the anchor at the
-  belief cap for up to 60 s, never more than a third of the remaining clock. Only
-  if that fails does search stop for the game.
+  from the last exact belief gets 2 s (`OBSCURO_EXACT_RECOVERY_SECONDS`) and a
+  sampled re-derivation another 2 s (`OBSCURO_REDERIVE_SECONDS`). If both fail, the
+  belief is repaired (`CourseStateBelief.repair`): the successors of the kept states
+  are edited to match the current observation (visible squares as observed, hidden
+  opponent pieces moved or swapped to fit) and become a new root, provenance
+  `repaired-to-current-observation`. Repaired states agree with what we see now, not
+  necessarily with the whole history. `OBSCURO_BELIEF_REPAIR=0` turns this off.
+  On the 10 local games with the biggest beliefs, mid-game breakdowns went from 4 of
+  20 sides to 0, and the slowest belief step from 60 s to 5 s. The anchor resample
+  (up to 60 s, at most a third of the clock) remains for a belief step that runs out
+  of time some other way.
 - **Protocol-only stdout.** Protocol lines go to a private duplicate of fd 1;
   fd 1 is pointed at stderr, so stray prints from Python, Rust or children cannot
   forfeit.

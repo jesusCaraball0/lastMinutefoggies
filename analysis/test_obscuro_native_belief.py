@@ -170,3 +170,63 @@ class SampledBeliefOnCapTests(unittest.TestCase):
         self.assertLess(capped.size, exact.size)
         replayed = NativeStateBelief._exact_replay(capped.anchor, capped.trail)
         self.assertEqual(replayed.size(), exact.size)
+
+
+class BeliefRepairTests(unittest.TestCase):
+    """Particle repair: after every kept state is contradicted, the successors
+    are edited to match the current observation instead of failing."""
+
+    def _run(self, seed, repair):
+        import os
+        from analysis.obscuro_chess_game import InconsistentObservation
+        from analysis.obscuro_state_belief import REPAIRED_PROVENANCE
+        old = os.environ.get('OBSCURO_BELIEF_REPAIR')
+        os.environ['OBSCURO_BELIEF_REPAIR'] = '1' if repair else '0'
+        try:
+            side, rng = seed % 2 == 0, random.Random(seed)
+            moves = random_game(300 + seed, 40)
+            belief = NativeStateBelief.initial(side, max_states=5000)
+            board, repaired = FowBoard(), 0
+            for uci in moves:
+                own = board.turn == side
+                board.push_uci(uci)
+                if outcome(board, Counter()) is not None:
+                    break  # observations are sent only while play is ongoing
+                view = observation(board, side)
+                # Keep one random state: usually not the true one, so the
+                # belief soon has no state consistent with the observations.
+                kept = NativeStateBelief(side, belief._native.subsample([rng.randrange(belief.size)]),
+                                         belief.current_private, belief.max_states, belief.provenance)
+                try:
+                    belief = kept.advance(view, own_action=uci if own else None)
+                except InconsistentObservation:
+                    return None
+                except ValueError:
+                    break  # own move illegal in the kept state: rerun with another
+                if belief.provenance == REPAIRED_PROVENANCE:
+                    repaired += 1
+                self.assertEqual(belief.current_observation, view)
+                for i in range(belief.size):
+                    record = belief.record(i)
+                    b = FowBoard(record.fen)
+                    self.assertEqual(observation(b, side), view)
+                    self.assertIsNone(outcome(b, Counter()))
+                    self.assertEqual(record.private[1].events[-1].value, observation(b, not side))
+            return repaired
+        finally:
+            if old is None:
+                os.environ.pop('OBSCURO_BELIEF_REPAIR', None)
+            else:
+                os.environ['OBSCURO_BELIEF_REPAIR'] = old
+
+    def test_repair_matches_view_where_plain_advance_fails(self):
+        repaired = failed = 0
+        for seed in range(12):
+            plain = self._run(seed, repair=False)
+            failed += plain is None
+            if plain is None:
+                count = self._run(seed, repair=True)
+                self.assertIsNotNone(count)
+                repaired += count
+        self.assertGreater(failed, 0)
+        self.assertGreater(repaired, 0)

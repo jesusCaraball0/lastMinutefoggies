@@ -786,3 +786,31 @@ changes are meaningful.
   the belief step took 3–6 s at about 350k states, and in the local v5–v4 match
   each version lost search for the rest of the game in 2 of 20 games after a
   belief stall.
+
+## gVisor and belief repair — December 5, 2026 (v6)
+
+Measured in the same Docker setup under gVisor (`runsc`, systrap, 2 CPUs, 4 GB),
+first 10 Black decisions of `ka7kyuzz`:
+
+| Build | Nodes/move | Expansions | Stockfish ms/expansion |
+| --- | --- | --- | --- |
+| v5, no gVisor | 813k | 19.5k | 0.33 |
+| v5, gVisor | 342k | 9.4k | 0.79 |
+| + one pipe write per query, fixed MultiPV 500 | 377k | 9.7k | 0.77 |
+| + Stockfish clock patch | 377k | 9.9k | 0.74 |
+| + clock patch, 1 expander | 362k | 9.9k | 0.35 |
+
+- Raw UCI on 400 random positions under gVisor: a MultiPV depth-1 query took
+  1.33 ms with stock Stockfish 14 and 0.39 ms with the clock patch (0.34 ms
+  without gVisor either way). Stockfish reads the clock once per root move to
+  decide on progress output after 3 s; each read is a slow syscall in the
+  sandbox. `make_submission.py` patches that check away at depth 1; output on
+  600 positions is identical apart from `time`/`nps`.
+- In the full search the gain is small because the 2 CPUs are saturated under
+  gVisor: one expander gives as many expansions as two. The sentry's own
+  syscall work competes with the solver and the Stockfish processes.
+- Belief repair replaces long recoveries (see `docs/OBSCURO_SUBMISSION.md`). In a
+  failing game the exact replay from a 29k-state anchor over 37 plies did not
+  finish in 600 s, so no time cap could have saved it. On the 10 big-belief
+  games: mid-game breakdowns 4/20 sides → 0/20, slowest step 60 s → 5 s,
+  9 repairs over 6 sides.

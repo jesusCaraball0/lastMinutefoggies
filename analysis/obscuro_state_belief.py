@@ -9,6 +9,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
+import contextlib
 import os
 import time
 import chess
@@ -333,6 +334,23 @@ class ExactStateBelief:
 
 
 SAMPLED_PROVENANCE = 'sampled-subset-after-state-cap'
+REPAIRED_PROVENANCE = 'repaired-to-current-observation'
+
+
+def _env_seconds(name, default):
+    return float(os.environ.get(name, default))
+
+
+@contextlib.contextmanager
+def _sub_deadline(seconds):
+    """Tighten NativeStateBelief.deadline to now + seconds for a block."""
+    saved = NativeStateBelief.deadline
+    limit = time.monotonic() + seconds
+    NativeStateBelief.deadline = limit if saved is None else min(saved, limit)
+    try:
+        yield
+    finally:
+        NativeStateBelief.deadline = saved
 
 
 class NativeStateBelief:
@@ -402,6 +420,8 @@ class NativeStateBelief:
     # research default). The tournament driver sets it so a runaway recovery
     # becomes a ResourceLimit instead of a lost clock.
     deadline = None
+    # Count of particle repairs in this process (telemetry).
+    repairs = 0
 
     @classmethod
     def _check_deadline(cls):
@@ -505,22 +525,42 @@ class NativeStateBelief:
         if result == 'empty' and anchor is not None:
             # Every kept state was contradicted: recompute the exact current
             # belief from the last exact one; if it fits, we are exact again.
-            exact = self._exact_replay(anchor, trail)
+            # Both history-consistent recoveries get a short allowance (long
+            # replays rarely succeed: 60 s exact replays timed out on 6 of 20
+            # game sides), then the belief is repaired from the current view.
+            try:
+                with _sub_deadline(_env_seconds('OBSCURO_EXACT_RECOVERY_SECONDS', 2.0)):
+                    exact = self._exact_replay(anchor, trail)
+            except ResourceLimit:
+                exact = None
             if exact not in (None, 'empty'):
                 result, anchor, trail, provenance = exact, None, (), anchor.provenance
             else:
-                for attempt in range(1, 6):  # sampled re-derivation
-                    rng = _random.Random(attempt * 7919 + len(trail))
-                    current = anchor
-                    for v, a in trail:
-                        NativeStateBelief._check_deadline()
-                        current, _ = current._step(v, a, rng)
-                        if current == 'empty':
-                            break
-                        current = NativeStateBelief(self.perspective, current, None, self.max_states, SAMPLED_PROVENANCE)
-                    if current != 'empty':
-                        result = current._native
-                        break
+                try:
+                    with _sub_deadline(_env_seconds('OBSCURO_REDERIVE_SECONDS', 2.0)):
+                        for attempt in range(1, 6):  # sampled re-derivation
+                            rng = _random.Random(attempt * 7919 + len(trail))
+                            current = anchor
+                            for v, a in trail:
+                                NativeStateBelief._check_deadline()
+                                current, _ = current._step(v, a, rng)
+                                if current == 'empty':
+                                    break
+                                current = NativeStateBelief(self.perspective, current, None, self.max_states, SAMPLED_PROVENANCE)
+                            if current != 'empty':
+                                result = current._native
+                                break
+                except ResourceLimit:
+                    pass
+        if result == 'empty' and os.environ.get('OBSCURO_BELIEF_REPAIR', '1') == '1':
+            # Particle repair: successors edited to match this view. They
+            # agree with the current observation, not the whole history, so
+            # they start a new root (no anchor) with their own provenance.
+            target = min(self.max_states, int(os.environ.get('OBSCURO_REPAIR_STATES', '50000')))
+            repaired = self._native.repair(view, own_action, self.size * 1000003 + len(trail), target)
+            if repaired != 'empty':
+                result, anchor, trail, provenance = repaired, None, (), REPAIRED_PROVENANCE
+                NativeStateBelief.repairs += 1
         if result == 'empty':
             raise InconsistentObservation('No feasible state after private observation')
         private = self.current_private

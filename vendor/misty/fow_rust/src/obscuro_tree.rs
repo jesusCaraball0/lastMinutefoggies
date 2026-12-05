@@ -1373,3 +1373,27 @@ impl ObscuroTree {
         Ok(d)
     }
 }
+
+/// Expand one record outside a tree (tests): children in UCI order as
+/// (action, fen, placement, turn, rights, key_ep, obs_white, obs_black,
+/// value, actor or -1 if terminal, info0, info1).
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn obscuro_expand_record(fen: String, positions: Vec<(String, bool, u64, Option<u8>)>,
+                             events0: Vec<(String, String)>, events1: Vec<(String, String)>,
+                             perspective: bool, evaluator: &Bound<'_, ObscuroSfEvaluator>)
+    -> PyResult<Vec<(String, String, String, bool, u64, Option<u8>, String, String, f64, i8, String, String)>> {
+    let mut chain: Option<Arc<Chain>> = None;
+    for (placement, turn, rights, ep) in positions {
+        chain = Some(Arc::new(Chain { key: PosKey { placement, turn, rights, ep }, prev: chain }));
+    }
+    let payload = Payload { fen, chain, private: [Priv::from_events(&events0), Priv::from_events(&events1)] };
+    let mut ev = evaluator.borrow_mut();
+    let e = ev.inner.as_mut().ok_or_else(|| PyValueError::new_err("closed evaluator"))?;
+    let kids = expand(&payload, perspective, e).map_err(PyRuntimeError::new_err)?;
+    Ok(kids.into_iter().map(|c| {
+        let [i0, i1] = c.info;
+        (c.action, c.fen, c.key.placement, c.key.turn, c.key.rights, c.key.ep, c.obs_white, c.obs_black,
+         c.value, if c.terminal { -1 } else { c.actor as i8 }, i0, i1)
+    }).collect())
+}

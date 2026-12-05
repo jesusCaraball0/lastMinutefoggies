@@ -155,6 +155,7 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 14: cached root-group keys, float publication, no redundant exact policy copy | 31,849 | 30,660 | 761 | 372 | 818.2 | 8.0 |
 | Rust tree (opt-in `OBSCURO_NATIVE_TREE=1`): native tree, solver + 2 expander threads, native C.8 commit; no carryover yet | 361,474 | 355,823 | 975 | 980 | 9,979 | 11.8 |
 | Rust tree with native carryover; now the default (`OBSCURO_NATIVE_TREE=0` restores the Python search) | 385,687 | 364,674 | 695 | 675 | 9,330 | 11.2 |
+| Rust tree: dense-scratch, compact-node solver pass (bit-identical to the engine pass) | 408,118 | 378,910 | 1,187 | 965 | 9,990 | 10.4 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -484,4 +485,15 @@ differs): 372,022 nodes, retention undefined on 2 of 9 later turns.
 Large retained trees make each solver pass slower: iterations fall to about
 120-280 when the tree has 400-490k nodes (about 1,000-1,650 on fresh trees).
 Faster passes are the next lever.
+
+**Faster solver pass.** The tree's trusted passes no longer use the engine's
+`frozen_pass_trusted`: the same arithmetic in the same order runs over a
+compact 24-byte copy of the engine nodes (kept in sync on growth and
+promotion), with per-pass contributions in vectors indexed by infoset and
+each infoset's frozen strategy computed once per pass. The checked pass every
+64th iteration is still the engine's. A test drives two identical searches in
+lockstep, one per pass implementation, and requires bit-identical root values,
+root optimizer state and selections over 150 iterations. Step time on a
+443k-node tree: 29.6 ms against 47.8 ms. Benchmark: 408,118 nodes per
+decision (up to 580,787), 1,187 solver iterations (was 695), peak RSS 1.9 GB.
 

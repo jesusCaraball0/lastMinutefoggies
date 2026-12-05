@@ -459,6 +459,281 @@ impl EqEngine {
 }
 
 // ---------------------------------------------------------------------------
+// Frozen PCFR+ pass with dense per-pass scratch.
+//
+// Same arithmetic, in the same order, as EqEngine::frozen_pass_trusted
+// (eq_collect_frozen + eq_apply_frozen) for trees whose decision keys are
+// 0..n and that have no explicit solve scope; per-pass hash maps are replaced
+// by vectors indexed by infoset, and each infoset's frozen strategy is
+// computed once per pass.
+
+#[derive(Default, Clone)]
+struct ActDelta {
+    last_strategy: f64,
+    cond_sum: f64,
+    last_regret: f64,
+    visit_count: u64,
+    value_sum: f64,
+    value_sq_sum: f64,
+}
+
+#[derive(Default, Clone)]
+struct Contrib {
+    stamp: u32,
+    visits: u64,
+    norm: f64,
+    leaf_sum: f64,
+    leaf_norm: f64,
+    owner: Option<bool>,
+    acts: Vec<ActDelta>,
+    strategy: Vec<f64>,
+    has_strategy: bool,
+}
+
+/// Compact copy of an engine node for passes (24 bytes instead of ~150).
+#[derive(Clone, Copy, Default)]
+struct CNode {
+    value: f64,
+    infoset: u32,
+    first: u32,
+    len: u32,
+    flags: u8,
+}
+const C_TERMINAL: u8 = 1;
+const C_CHANCE: u8 = 2;
+const C_WHITE: u8 = 4;
+
+#[derive(Default)]
+struct PassScratch {
+    epoch: u32,
+    contrib: Vec<Contrib>,
+    touched: Vec<u32>,
+    cnodes: Vec<CNode>,
+    children: Vec<u32>,
+    keys: Vec<u32>,
+    probs: Vec<f64>,
+    has_actions: Vec<bool>,
+}
+
+impl PassScratch {
+    fn compact(&mut self, node: &crate::EqNode) -> CNode {
+        let first = self.children.len() as u32;
+        self.children.extend_from_slice(&node.child_nodes);
+        match &node.chance {
+            Some(p) => {
+                self.probs.extend_from_slice(p);
+                self.keys.extend(std::iter::repeat_n(0, node.child_nodes.len()));
+            }
+            None => {
+                self.probs.extend(std::iter::repeat_n(0.0, node.child_nodes.len()));
+                self.keys.extend_from_slice(&node.child_keys);
+            }
+        }
+        let mut flags = 0;
+        if node.is_terminal { flags |= C_TERMINAL; }
+        if node.chance.is_some() { flags |= C_CHANCE; }
+        if node.to_move_white { flags |= C_WHITE; }
+        CNode {
+            value: if node.is_terminal { node.terminal_val_white } else { node.leaf_value },
+            infoset: node.infoset,
+            first,
+            len: node.child_nodes.len() as u32,
+            flags,
+        }
+    }
+
+    /// Bring the compact copy up to date: new engine nodes, then promotions.
+    fn sync(&mut self, eng: &EqEngine, dirty: &mut Vec<u32>) {
+        let before = self.cnodes.len();
+        if before > eng.nodes.len() {
+            // A different engine (tests re-attach): rebuild.
+            self.cnodes.clear();
+            self.children.clear();
+            self.keys.clear();
+            self.probs.clear();
+            dirty.clear();
+            return self.sync(eng, dirty);
+        }
+        for id in before..eng.nodes.len() {
+            let c = self.compact(&eng.nodes[id]);
+            self.cnodes.push(c);
+        }
+        for id in dirty.drain(..) {
+            if (id as usize) < before {
+                let c = self.compact(&eng.nodes[id as usize]);
+                self.cnodes[id as usize] = c;
+            }
+        }
+    }
+
+    fn begin(&mut self, isets: usize) {
+        if self.contrib.len() < isets {
+            self.contrib.resize_with(isets, Contrib::default);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for c in self.contrib.iter_mut() {
+                c.stamp = 0;
+            }
+            self.epoch = 1;
+        }
+        self.touched.clear();
+    }
+
+    fn touch(&mut self, iset: usize) -> &mut Contrib {
+        let epoch = self.epoch;
+        let c = &mut self.contrib[iset];
+        if c.stamp != epoch {
+            c.stamp = epoch;
+            c.visits = 0;
+            c.norm = 0.0;
+            c.leaf_sum = 0.0;
+            c.leaf_norm = 0.0;
+            c.owner = None;
+            c.acts.clear();
+            c.has_strategy = false;
+            self.touched.push(iset as u32);
+        }
+        &mut self.contrib[iset]
+    }
+
+    fn collect(&mut self, eng: &EqEngine, id: u32, tw: bool, pw: bool, cf: f64) -> f64 {
+        if cf == 0.0 {
+            return 0.0;
+        }
+        let node = self.cnodes[id as usize];
+        if node.flags & C_TERMINAL != 0 {
+            return if tw { node.value } else { -node.value };
+        }
+        let to_move_white = node.flags & C_WHITE != 0;
+        if node.len == 0 {
+            let value = if tw == pw { node.value } else { -node.value };
+            if node.flags & C_CHANCE == 0 && to_move_white == tw
+                && self.has_actions.get(node.infoset as usize).copied().unwrap_or(false) {
+                let c = self.touch(node.infoset as usize);
+                c.leaf_sum += cf * value;
+                c.leaf_norm += cf;
+            }
+            return value;
+        }
+        let (first, n) = (node.first as usize, node.len as usize);
+        if node.flags & C_CHANCE != 0 {
+            let mut parts = Vec::with_capacity(n);
+            for i in 0..n {
+                let (child, p) = (self.children[first + i], self.probs[first + i]);
+                parts.push(p * self.collect(eng, child, tw, pw, cf * p));
+            }
+            return parts.into_iter().sum();
+        }
+        let iset = node.infoset as usize;
+        let strategy = {
+            let keys = &self.keys[first..first + n];
+            let c = &mut self.contrib[iset];
+            let fresh = c.stamp != self.epoch;
+            if fresh || !c.has_strategy {
+                let st = crate::eq_current_strategy(&eng.infosets[iset], keys);
+                let c = self.touch(iset);
+                c.strategy = st;
+                c.has_strategy = true;
+            }
+            self.contrib[iset].strategy.clone()
+        };
+        let own = to_move_white == tw;
+        let mut values = Vec::with_capacity(n);
+        for i in 0..n {
+            let child = self.children[first + i];
+            values.push(self.collect(eng, child, tw, pw, if own { cf } else { cf * strategy[i] }));
+        }
+        let value: f64 = strategy.iter().zip(&values).map(|(p, v)| p * v).sum();
+        let need = self.keys[first..first + n].iter().map(|&k| k as usize + 1).max().unwrap_or(0).max(n);
+        let epoch = self.epoch;
+        let _ = epoch;
+        self.touch(iset);
+        let (contrib, keys) = (&mut self.contrib, &self.keys);
+        let c = &mut contrib[iset];
+        c.visits += 1;
+        c.owner = Some(to_move_white);
+        if own {
+            c.norm += cf;
+        }
+        if c.acts.len() < need {
+            c.acts.resize(need, ActDelta::default());
+        }
+        for i in 0..n {
+            let stats = &mut c.acts[keys[first + i] as usize];
+            stats.last_strategy = strategy[i];
+            if own {
+                stats.cond_sum += cf * values[i];
+                stats.last_regret += cf * (values[i] - value);
+                stats.visit_count += 1;
+                stats.value_sum += values[i];
+                stats.value_sq_sum += values[i] * values[i];
+            }
+        }
+        value
+    }
+
+    fn apply(&mut self, eng: &mut EqEngine, update_white: bool) {
+        for &iset in &self.touched {
+            let c = &self.contrib[iset as usize];
+            let im = &mut eng.infosets[iset as usize];
+            im.visits += c.visits;
+            let norm = c.norm + c.leaf_norm;
+            let owner_ok = match c.owner {
+                Some(o) => o == update_white,
+                None => im.owner_white == Some(update_white) || c.norm == 0.0,
+            };
+            if norm > 0.0 && owner_ok {
+                for (key, stats) in im.actions.iter_mut() {
+                    let own = c.acts.get(*key as usize).map_or(0.0, |d| d.cond_sum);
+                    stats.cond_value = (own + c.leaf_sum) / norm;
+                }
+                im.cond_valid = true;
+            }
+            for (key, delta) in c.acts.iter().enumerate() {
+                let stats = im.actions.entry(key as u32).or_default();
+                stats.last_strategy = delta.last_strategy;
+                if c.owner == Some(update_white) {
+                    im.seeded = true;
+                    im.owner_white = Some(update_white);
+                    stats.regret = (stats.regret + delta.last_regret).max(0.0);
+                    stats.last_regret = delta.last_regret;
+                    stats.visit_count += delta.visit_count;
+                    stats.value_sum += delta.value_sum;
+                    stats.value_sq_sum += delta.value_sq_sum;
+                }
+            }
+        }
+    }
+
+    /// EqEngine::frozen_pass_trusted equivalent (see above).
+    fn pass(&mut self, eng: &mut EqEngine, dirty: &mut Vec<u32>, roots: &[u32], pw: bool, tw: bool, weights: &[f64]) -> PyResult<Vec<f64>> {
+        self.sync(eng, dirty);
+        if roots.len() != weights.len() || roots.is_empty()
+            || weights.iter().any(|w| !w.is_finite() || *w < 0.0)
+            || roots.iter().any(|&r| r as usize >= eng.nodes.len()) {
+            return Err(PyValueError::new_err("Nonempty roots require matching finite nonnegative weights"));
+        }
+        self.begin(eng.infosets.len());
+        self.has_actions.clear();
+        self.has_actions.extend(eng.infosets.iter().map(|i| !i.actions.is_empty()));
+        let mut values = vec![0.0; roots.len()];
+        let mut order: Vec<usize> = (0..roots.len()).collect();
+        order.sort_by_key(|&i| roots[i]);
+        for i in order {
+            values[i] = if weights[i] == 0.0 {
+                let value = crate::eq_eval(&eng.nodes, &eng.infosets, None, roots[i], pw);
+                if tw == pw { value } else { -value }
+            } else {
+                self.collect(eng, roots[i], tw, pw, weights[i])
+            };
+        }
+        self.apply(eng, tw);
+        Ok(values)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tree state.
 
 struct TNode {
@@ -545,6 +820,10 @@ struct TreeState {
     info_ids: FxHashMap<String, u32>,
     timed: Vec<(f64, Vec<u32>)>,
     status: Status,
+    scratch: PassScratch,
+    fast_pass: bool,
+    /// Engine nodes promoted since the last fast pass.
+    dirty: Vec<u32>,
 }
 
 enum Published {
@@ -688,6 +967,8 @@ impl TreeState {
             let checked = self.iteration % 64 == 0;
             values = if checked {
                 eng.frozen_pass_inner(self.roots.clone(), true, player == 0, pw.clone())?
+            } else if self.fast_pass && eng.kluss_keep.is_none() {
+                self.scratch.pass(eng, &mut self.dirty, &self.roots, true, player == 0, pw)?
             } else {
                 eng.frozen_pass_trusted(self.roots.clone(), true, player == 0, pw.clone())?
             };
@@ -796,6 +1077,7 @@ impl TreeState {
         // (the leaf was registered with it), so this only asserts identity.
         eng.promote_trusted(self.nodes[h as usize].native, actor == 0, key_iset,
                             (0..kids.len() as u32).collect(), native_children.clone());
+        self.dirty.push(self.nodes[h as usize].native);
         self.labels.insert(key_iset, labels);
         if is_new_key {
             let sign = if actor == 0 { 1.0 } else { -1.0 };
@@ -1069,7 +1351,7 @@ impl TreeState {
             root_stats: Stats::new(0), stats: FxHashMap::default(), last_margins: Vec::new(),
             last_values: Vec::new(), iteration: 0, revision: 0, perspective, max_nodes, rng,
             log: Vec::new(), log_cursor: 0, info_strs: Vec::new(), info_ids: FxHashMap::default(),
-            timed: Vec::new(), status: Status::default(),
+            timed: Vec::new(), status: Status::default(), scratch: PassScratch::default(), fast_pass: true, dirty: Vec::new(),
         }
     }
 
@@ -1513,6 +1795,9 @@ impl ObscuroTree {
             info_ids,
             timed: Vec::new(),
             status: Status::default(),
+            scratch: PassScratch::default(),
+            fast_pass: true,
+            dirty: Vec::new(),
         };
         for h in new {
             st.add_new(h);
@@ -1807,6 +2092,11 @@ impl ObscuroTree {
     fn root_key(&self, our_info: &str) -> Option<(u32, Vec<String>)> {
         let iset = *self.st.intern.get(&(0, our_info.to_string()))?;
         Some((iset, self.st.labels.get(&iset)?.clone()))
+    }
+
+    /// Use the dense-scratch trusted pass (default) or the engine's own.
+    fn set_fast_pass(&mut self, on: bool) {
+        self.st.fast_pass = on;
     }
 
     fn group_keys(&self) -> Vec<String> {

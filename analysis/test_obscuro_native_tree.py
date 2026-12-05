@@ -544,3 +544,40 @@ class NativeRetentionAgainstPython(unittest.TestCase):
 def chess_move(uci):
     import chess
     return chess.Move.from_uci(uci)
+
+
+@unittest.skipUnless(HAVE, 'needs rebuilt fow_rust and FOW_STOCKFISH')
+class FastPassMatchesEnginePass(unittest.TestCase):
+    """The dense-scratch trusted pass against EqEngine.frozen_pass_trusted:
+    two identical searches driven in lockstep must agree bit for bit."""
+
+    def test_bitwise(self):
+        from analysis.obscuro_native_tree import build_tree, evaluator_for
+        session, belief, evaluator = _turn_two()
+        evals = [evaluator_for(evaluator) for _ in range(2)]
+        try:
+            trees = []
+            for i, fast in enumerate((True, False)):
+                native, _ = _make_native(session, belief, None)
+                tree, _ = build_tree(native, True, random.Random(0))
+                tree.attach(native.engine)
+                tree.set_fast_pass(fast)
+                trees.append(tree)
+            for i in range(150):
+                values = [t.step() for t in trees]
+                self.assertEqual(values[0], values[1], i)
+                self.assertEqual(trees[0].root_state(), trees[1].root_state(), i)
+                state = random.Random(i).getstate()[1]
+                picks = []
+                for t in trees:
+                    t.set_rng_state(list(state[:624]), state[624])
+                    picks.append(t.select(i % 2))
+                self.assertEqual(picks[0], picks[1], i)
+                if picks[0] is not None:
+                    for t, e in zip(trees, evals):
+                        self.assertEqual(t.expand_publish(picks[0], e), 'done')
+            self.assertGreater(trees[0].node_count, 2000)
+        finally:
+            for e in evals:
+                e.close()
+            evaluator.close()

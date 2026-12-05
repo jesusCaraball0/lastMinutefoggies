@@ -1,16 +1,18 @@
 # Integrated Obscuro reproduction path
 
+Setting up from a fresh clone? Start with [SETUP_FROM_FRESH_CLONE.md](SETUP_FROM_FRESH_CLONE.md).
+
 Updated December 4, 2026. Akshat's PR is integrated from main `9790a19`, including
 his solver APIs, storage/remap, belief status/sampling, concurrency and match
 runner. Jesus's scoped games, blueprints, gifts, root gadgets and move selection
-use the same rebuilt native library. Current working changes are not committed.
+use the same rebuilt native library. This work, plus the Rust search tree, is merged into main (PR 2, `ac80885`).
 
 ## Run it
 
 Use Python3.11+ with `chess` and a Rust extension rebuilt from this checkout.
 Pin Stockfish14 and `nn-3475407dc199.nnue`. The existing Misty development skill
-covers installing/building these dependencies. A local tested interpreter is
-`out/experiments/obscuro-main-integration-20261204/runtime/bin/python`.
+covers installing/building these dependencies. The setup guide builds these into
+`.venv` (tested with Python 3.13).
 
 ```sh
 export PYTHONPATH="$PWD/vendor/misty/src:$PWD"

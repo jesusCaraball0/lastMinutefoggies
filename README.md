@@ -1,5 +1,7 @@
 # Fog of War Chess starter kit
 
+**Run our Obscuro bot:** follow [docs/SETUP_FROM_FRESH_CLONE.md](docs/SETUP_FROM_FRESH_CLONE.md) (venv, Rust extension, Stockfish 14, first game and match).
+
 New contributors: start with the [project skills and setup guide](.AGENTS/README.md).
 The editable Misty engine is in [`vendor/misty/`](vendor/README.md).
 

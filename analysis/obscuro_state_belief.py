@@ -6,13 +6,13 @@ sampled search root explicitly assumes enemy perfect information (C.1). It is
 never substituted for an old retained search history or a Bayesian posterior.
 """
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import chess
 from referee import fow_moves, observation, outcome, position_key
 from analysis.obscuro_chess_game import (ExactBelief, ChessHistory, ResourceLimit,
-    InconsistentObservation, _terminal_evidence, _validate_history, _view, _positive_int)
+    InconsistentObservation, _advance_history, _terminal_evidence, _validate_history, _view, _positive_int)
 
 
 def _visible_mask(board, perspective):
@@ -195,6 +195,18 @@ class ExactStateBelief:
         return ('exact-compatible-course-states-from-known-start' if self.provenance == 'enumerated-from-known-start'
                 else 'explicit-state-support-completeness-not-established')
 
+    @property
+    def size(self):
+        return len(self.histories)
+
+    def sample_roots(self, rng, need, represented):
+        """Uniform sample without replacement of states not represented by
+        the given records, in key order (C.1 root supplementation)."""
+        excluded = {course_state_key(r) for r in represented}
+        pool = dict(zip(self.state_keys, self.histories))
+        candidates = [pool[key] for key in sorted(pool) if key not in excluded]
+        return rng.sample(candidates, min(need, len(candidates)))
+
     def advance(self, view, *, own_action=None, ongoing=True):
         view = _view(view)
         if type(ongoing) is not bool:
@@ -262,3 +274,118 @@ class ExactStateBelief:
         if not compatible:
             raise InconsistentObservation('No feasible state after private observation')
         return self._filtered_successors(compatible)
+
+
+    # Original slow enumeration (python-chess per child, full constructor
+    # validation), kept as the reference for differential tests.
+    def advance_reference(self, view, *, own_action=None, ongoing=True):
+        view = _view(view)
+        if type(ongoing) is not bool:
+            raise ValueError('Explicit boolean public continuation status required')
+        turns = {h.board().turn for h in self.histories}
+        if len(turns) != 1:
+            raise ValueError('Feasible states must have one public turn')
+        own = next(iter(turns)) == self.perspective
+        if own != (own_action is not None):
+            raise ValueError('Own action is required exactly on our move transition')
+        if own and (not isinstance(own_action, str) or chess.Move.from_uci(own_action).uci() != own_action):
+            raise ValueError('Canonical UCI own action required')
+        compatible = {}
+        for record in self.histories:
+            board = record.board()
+            if outcome(board, Counter(record.positions)) is not None:
+                continue
+            actions = sorted(m.uci() for m in fow_moves(board))
+            if own:
+                if own_action not in actions:
+                    raise ValueError('Own executable action must be legal in every feasible state')
+                actions = (own_action,)
+            for action in actions:
+                child = _advance_history(record, action, self.perspective)
+                next_board = child.board()
+                if observation(next_board, self.perspective) != view:
+                    continue
+                if ongoing and outcome(next_board, Counter(child.positions)) is not None:
+                    continue
+                child = replace(child, positions=relevant_positions(child))
+                key = course_state_key(child)
+                previous = compatible.get(key)
+                if previous is None or child.history < previous.history:
+                    compatible[key] = child
+                if self.max_states is not None and len(compatible) > self.max_states:
+                    raise ResourceLimit('Exact feasible-state limit exceeded; no support truncation performed')
+        if not compatible:
+            raise InconsistentObservation('No feasible state after private observation')
+        return ExactStateBelief(self.perspective,
+            tuple(compatible[k] for k in sorted(compatible)), self.max_states, self.provenance)
+
+
+
+class NativeStateBelief:
+    """``ExactStateBelief`` backed by ``fow_rust.CourseStateBelief``.
+
+    Same exact support, representatives and key order (differential tests in
+    ``analysis/test_obscuro_native_belief.py``), without materializing every
+    state: records are built only for sampled roots, and the opponent's
+    private history is replayed natively along the representative history.
+    """
+
+    def __init__(self, perspective, native, current_private, max_states, provenance):
+        self.perspective, self.max_states, self.provenance = perspective, max_states, provenance
+        self._native, self.current_private = native, current_private
+
+    @classmethod
+    def initial(cls, perspective, *, max_states=100000):
+        import fow_rust
+        _positive_int(max_states, 'max_states')
+        reference = ExactStateBelief.initial(perspective, max_states=max_states)
+        return cls(perspective, fow_rust.CourseStateBelief(perspective, max_states),
+                   reference.current_private, max_states, reference.provenance)
+
+    current_observation = ExactStateBelief.current_observation
+    exactness = ExactStateBelief.exactness
+
+    @property
+    def size(self):
+        return self._native.size()
+
+    def record(self, i):
+        from analysis.obscuro_reuse import PrivateEvent, PrivateHistory
+        history, fen, positions, events = self._native.record(i)
+        opponent = PrivateHistory(tuple(PrivateEvent(kind, value) for kind, value in events))
+        return ChessHistory(history, fen, (self.current_private, opponent), tuple(positions))
+
+    @property
+    def histories(self):
+        """Every state, materialized (costly: for tests and small beliefs)."""
+        return tuple(self.record(i) for i in range(self.size))
+
+    def sample_roots(self, rng, need, represented):
+        """Same draw as ``ExactStateBelief.sample_roots`` for the same rng."""
+        excluded = sorted({i for r in represented
+                           if (i := self._native.index_of(r.fen, list(relevant_positions(r)))) is not None})
+        available = self.size - len(excluded)
+        out = []
+        for j in rng.sample(range(available), min(need, available)):
+            for e in excluded:  # candidate j -> state index, skipping excluded
+                if e <= j:
+                    j += 1
+                else:
+                    break
+            out.append(self.record(j))
+        return out
+
+    def advance(self, view, *, own_action=None, ongoing=True):
+        if ongoing is not True:
+            raise ValueError('Native belief models ongoing play only; use ExactStateBelief.advance_reference')
+        view = _view(view)
+        result = self._native.advance(view, own_action)
+        if result == 'limit':
+            raise ResourceLimit('Exact feasible-state limit exceeded; no support truncation performed')
+        if result == 'empty':
+            raise InconsistentObservation('No feasible state after private observation')
+        private = self.current_private
+        if own_action is not None:
+            private = private.act(own_action)
+        return NativeStateBelief(self.perspective, result, private.observe(view),
+                                 self.max_states, self.provenance)

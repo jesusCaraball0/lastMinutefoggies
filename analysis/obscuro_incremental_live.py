@@ -112,19 +112,23 @@ class IncrementalChessSession:
         # P is the exact set of possible COURSE STATES. Several historical paths
         # can reach one state; newly sampled perfect-information roots need one
         # representative. Retained histories are never deduplicated or capped.
-        if hasattr(belief, 'state_keys'):
-            # Exact-state transitions already computed unique canonical keys.
-            # Do not parse/re-key the entire feasible support before sampling
-            # only 256 roots; on large beliefs this consumed the search budget.
-            pool = dict(zip(belief.state_keys, belief.histories))
+        if hasattr(belief, 'sample_roots'):  # one representative per key already
+            possible = belief.size
+            need = max(0, min(self.min_roots, possible)-len(current))
+            sampled = belief.sample_roots(rng, need, [records[h] for h in current])
         else:
-            pool = {}
-            for record in sorted(belief.histories, key=lambda h: h.history):
-                pool.setdefault(state_key(record), record)
-        represented = {state_key(records[h]) for h in current}
-        candidates = [pool[key] for key in sorted(pool) if key not in represented]
-        need = max(0, min(self.min_roots, len(pool))-len(current))
-        sampled = rng.sample(candidates, min(need, len(candidates)))
+            if hasattr(belief, 'state_keys'):
+                # Exact-state transitions already computed unique canonical keys.
+                pool = dict(zip(belief.state_keys, belief.histories))
+            else:
+                pool = {}
+                for record in sorted(belief.histories, key=lambda h: h.history):
+                    pool.setdefault(state_key(record), record)
+            represented = {state_key(records[h]) for h in current}
+            candidates = [pool[key] for key in sorted(pool) if key not in represented]
+            possible = len(pool)
+            need = max(0, min(self.min_roots, possible)-len(current))
+            sampled = rng.sample(candidates, min(need, len(candidates)))
         for original in sampled:
             record = _singleton(original) if old is not None or original.history != "start" else original
             _validate_history(record, belief.perspective)
@@ -153,7 +157,7 @@ class IncrementalChessSession:
             snapshot = freeze_blueprint(HistoryForest(tuple(nodes.values())), weights,
                 policies, evidence, version='turn-%s' % self.turn,
                 objective='course-fow/sequential-growing-continuation')
-        return PartialBlueprint(snapshot, boundary), tuple(groups), tuple(sorted(current)), records, len(sampled), len(pool)
+        return PartialBlueprint(snapshot, boundary), tuple(groups), tuple(sorted(current)), records, len(sampled), possible
 
     def choose(self, belief, legal_actions, *, iterations=100, budget_seconds=None):
         if type(iterations) is not int or iterations < 1:
@@ -173,6 +177,8 @@ class IncrementalChessSession:
         retained_infosets = {(0 if n.role == 'us' else 1, n.infosets[0 if n.role == 'us' else 1])
                              for h, n in partial.snapshot.forest.indexed_nodes.items()
                              if h in retained and n.role in ('us', 'opponent')}
+        phase_started = time.monotonic()
+        phases = dict(prepare=phase_started-total_started)
         strict = os.environ.get('OBSCURO_STRICT_AUDIT') == '1'
         provider = ChessExpander(records, self.evaluator, belief.perspective, strict=strict)
         shared = None if not groups else SharedContinuation(partial.snapshot, groups)
@@ -199,6 +205,8 @@ class IncrementalChessSession:
                 max_iterations=max(iterations*100, 1000))
         joined = False
         root_key = (0, info)
+        phases['setup'] = time.monotonic()-phase_started
+        phase_started = time.monotonic()
 
         def solve_once():
             # Hot path: float solver state only. The exact audited receipt is
@@ -237,6 +245,8 @@ class IncrementalChessSession:
         if pool is not None:
             resource_limited = bool(worker_status['node_limit'])
         loop_seconds = (time.monotonic_ns()-started)/10**9
+        phases['search'] = time.monotonic()-phase_started
+        phase_started = time.monotonic()
         final = native.snapshot()
         if shared is not None:
             enters, maximum = native.root_policies()
@@ -296,7 +306,9 @@ class IncrementalChessSession:
             stack.extend((edge.child, depth+1) for edge in node.edges)
         acting_infosets = {(0 if n.role == 'us' else 1, n.infosets[0 if n.role == 'us' else 1])
                            for n in native.nodes.values() if n.role in ('us', 'opponent')}
+        phases['commit'] = time.monotonic()-phase_started
         self.last_search_status = dict(sampled_roots=sampled, possible_states=possible,
+            phase_seconds=phases,
             setup_seconds=setup_seconds, loop_seconds_including_setup=loop_seconds,
             post_search_seconds=(time.monotonic_ns()-started)/10**9-loop_seconds,
             retained_nodes=len(retained), retained_acting_infosets=len(retained_infosets),
@@ -311,6 +323,6 @@ class IncrementalChessSession:
             current_infoset_conditional_value=str(evaluation.infoset_map()[(0, info)].conditional_us))
         if isinstance(trace, dict):
             trace.update(self.last_search_status)
-        return LiveResult(move, mode, native.iteration, len(belief.histories),
+        return LiveResult(move, mode, native.iteration, getattr(belief, 'size', None) or len(belief.histories),
             native.nodecount, len(native.active), belief.exactness, trace,
             time.monotonic()-total_started, Fraction(time.monotonic_ns()-started, 10**9))

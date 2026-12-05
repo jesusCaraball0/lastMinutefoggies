@@ -82,3 +82,32 @@ def test_king_capture_is_a_terminal_win(persp_white, expected):
     _, _, _, _, is_terminal, value, _, _ = capture[0]
     assert is_terminal and value == expected
     assert all(not c[4] for c in children if c is not capture[0])
+
+
+def test_lean_client_matches_python_chess_on_one_query_sequence(sf):
+    """The lean UCI client (used by the obscuro-repro evaluator) returns the
+    same values as python-chess over the same ordered single/MultiPV queries,
+    and exposes the engine id and configure() that the evaluator uses."""
+    import random
+
+    rng, positions = random.Random(7), []
+    for game in range(24):
+        board = chess.Board()
+        for _ in range(rng.randint(0, 30)):
+            moves = list(board.legal_moves)
+            if not moves:
+                break
+            board.push(rng.choice(moves))
+        if not board.is_game_over():
+            positions.append((board.copy(stack=False), game % 3 == 0, game % 2 == 0))
+    results = []
+    for lean in (False, True):
+        ev = StockfishLeafEval(path=sf.path, tanh_scale_cp=600.0, threads=1, use_lean=lean)
+        try:
+            ev._engine.configure({"Hash": ev.hash_mb})
+            assert ev._engine.id["name"].startswith("Stockfish")
+            results.append([ev.evaluate(b, side) if single else ev.evaluate_children(b, side)
+                            for b, side, single in positions * 2])
+        finally:
+            ev.close()
+    assert results[0] == results[1]

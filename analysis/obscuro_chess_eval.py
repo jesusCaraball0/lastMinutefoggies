@@ -9,6 +9,7 @@ from fractions import Fraction
 import hashlib
 import math
 import threading
+import time
 from pathlib import Path
 
 import chess
@@ -26,6 +27,8 @@ class ChessEvaluator:
         self._peer_lock, self._peers = threading.Lock(), []
         self.path = Path(path).resolve()
         self.fallback = fallback
+        # Lean UCI client: same command stream and values as python-chess
+        # (vendor/misty/tests/test_leaf_eval_semantics.py), ~3x faster per call.
         self._eval = StockfishLeafEval(path=str(self.path), tanh_scale_cp=600.0,
                                       threads=1, use_lean=True)
         self.name = self._eval._engine.id.get('name', '')
@@ -45,6 +48,7 @@ class ChessEvaluator:
         self.fallback_count = 0
         self.batch_count = 0
         self.castling_child_queries = 0
+        self.eval_seconds = 0.0  # wall time inside SF14 queries (telemetry only)
         self._children = {}
 
     def peer(self):
@@ -79,7 +83,9 @@ class ChessEvaluator:
         if not board.is_valid():
             return self._fallback(board, side)
         before = self._eval.fallback_count
+        started = time.monotonic()
         value = self._eval.evaluate(board, side)
+        self.eval_seconds += time.monotonic()-started
         if self._eval.fallback_count != before:
             return self._fallback(board, side)
         return Fraction(str(value))
@@ -88,6 +94,7 @@ class ChessEvaluator:
         key = (board.fen(en_passant='fen'), side)
         if key not in self._children:
             self.batch_count += 1
+            started = time.monotonic()
             raw = self._eval.evaluate_children(board, side)
             result = {}
             for move in fow_moves(board):
@@ -111,6 +118,7 @@ class ChessEvaluator:
                     result[move.uci()] = Fraction(str(score))
                 else:
                     result[move.uci()] = self._fallback(child, side)
+            self.eval_seconds += time.monotonic()-started
             self._children[key] = result
         return dict(self._children[key])
 
@@ -147,7 +155,11 @@ class ChessEvaluator:
                     fallback_count=self.fallback_count, batch_count=self.batch_count,
                     castling_child_queries=self.castling_child_queries,
                     castling_adaptation='SF14 depth-one at surviving child; extra query beyond parent MultiPV',
-                    upstream_failure_count=self._eval.fallback_count)
+                    upstream_failure_count=self._eval.fallback_count,
+                    eval_seconds=self.eval_seconds,
+                    peer_eval_seconds=sum(e[0].eval_seconds for e in self._peers),
+                    peer_batch_count=sum(e[0].batch_count for e in self._peers),
+                    peer_fallback_count=sum(e[0].fallback_count for e in self._peers))
 
 
 class _PeerLease:

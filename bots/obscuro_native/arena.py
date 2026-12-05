@@ -8,6 +8,7 @@ from dataclasses import asdict
 from fractions import Fraction
 import json
 from pathlib import Path
+import resource
 import sys
 import time
 
@@ -16,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'vendor/misty/src'))
 
 from analysis.obscuro_chess_game import ExactBelief
-from analysis.obscuro_state_belief import ExactStateBelief
+from analysis.obscuro_state_belief import ExactStateBelief, NativeStateBelief
 from analysis.obscuro_chess_eval import ChessEvaluator
 from analysis.obscuro_live import NativeChessSession
 from analysis.obscuro_incremental_live import IncrementalChessSession
@@ -38,6 +39,8 @@ def main(argv=None):
     p.add_argument('--max-histories', type=int, default=10000)
     p.add_argument('--max-states', type=int, default=None,
                    help='optional fail-fast state limit; default is uncapped exact enumeration')
+    p.add_argument('--belief-backend', choices=('native', 'python'), default='native',
+                   help='exact course-state belief: Rust (default) or the Python reference; identical support')
     p.add_argument('--max-nodes', type=int, default=250000)
     p.add_argument('--telemetry', type=Path, required=True)
     args = p.parse_args(argv)
@@ -47,7 +50,10 @@ def main(argv=None):
     if color not in ('w', 'b'):
         raise ValueError('Invalid private wire color')
     side = color == 'w'
-    belief = (ExactStateBelief.initial(side, max_states=args.max_states)
+    state_belief = NativeStateBelief if args.belief_backend == 'native' else ExactStateBelief
+    # The native belief needs an explicit cap; uncapped Python enumeration keeps None.
+    max_states = args.max_states if args.max_states is not None or args.belief_backend == 'python' else 1000000
+    belief = (state_belief.initial(side, max_states=max_states)
               if args.search_mode == 'incremental' else
               ExactBelief.initial(side, max_histories=args.max_histories))
     tracker = ObservationTracker(side)
@@ -62,7 +68,8 @@ def main(argv=None):
         with args.telemetry.open('w') as log:
             print(json.dumps(dict(kind='identity', profile='obscuro-'+args.search_mode+'-dev', search_mode=args.search_mode, workers=args.workers if args.search_mode == "incremental" else 1,
                 evaluator=evaluator.identity(), horizon=args.horizon, seed=args.seed,
-                max_nodes=args.max_nodes, max_histories=args.max_histories, max_states=args.max_states,
+                max_nodes=args.max_nodes, max_histories=args.max_histories, max_states=max_states,
+                belief_backend=args.belief_backend,
                 search_seconds=args.search_seconds, iterations=args.iterations)), file=log, flush=True)
             print('ready', flush=True)
             pending, initial, ply, last_move = [], True, 0, None
@@ -75,6 +82,7 @@ def main(argv=None):
                 started = time.monotonic()
                 if not pending:
                     raise ValueError('Clock prompt without private observation')
+                belief_started = time.monotonic()
                 for view in pending:
                     tracker.observe(view)
                     if initial:
@@ -90,6 +98,7 @@ def main(argv=None):
                             elapsed_seconds=time.monotonic()-belief_started,
                             states=len(belief.histories), own_transition=own)), file=log, flush=True)
                 pending.clear()
+                belief_seconds = time.monotonic()-belief_started
                 legal = candidates(tracker.current, side, tracker.rights,
                                    tracker.previous, apply_king_safety=False)[1]
                 available = max(.001, remaining-(time.monotonic()-started)-.1)
@@ -98,7 +107,8 @@ def main(argv=None):
                     iterations=args.iterations, budget_seconds=budget)
                 print(json.dumps(dict(kind='commit', ply=ply, clock=remaining,
                     result=asdict(result), search_status=getattr(session, 'last_search_status', {}),
-                    evaluator=evaluator.identity()), default=str), file=log, flush=True)
+                    evaluator=evaluator.identity(), belief_seconds=belief_seconds,
+                    peak_rss_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024), default=str), file=log, flush=True)
                 chosen = chess.Move.from_uci(result.move)
                 if chosen not in legal:
                     raise ValueError('Commit outside executable legal set')

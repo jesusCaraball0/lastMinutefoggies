@@ -46,6 +46,93 @@ def _singleton(record):
     return replace(record, private=private)
 
 
+def _dyadic(x):
+    """x == n / 2**k exactly (every finite float is dyadic)."""
+    n, d = float(x).as_integer_ratio()
+    return n, d.bit_length()-1
+
+
+def _scaled(pairs):
+    """Dyadic (n, k) values as integers over one common 2**K."""
+    if not pairs:
+        return [], 0
+    top = max(k for _, k in pairs)
+    return [n << (top-k) for n, k in pairs], top
+
+
+def carry_root_specs(rows_by_group):
+    """Retained root groups for next_turn, in exact integer arithmetic.
+
+    Same floats as carry_root_specs_reference (every input is a binary float,
+    so each Fraction there is dyadic until the division; int / int rounds the
+    exact quotient once, as Fraction.__float__ does). Returns (reset or None,
+    [(info, [(h, p)], alternate, reach)]) sorted by opponent infoset, where
+    reach is the group's dyadic opponent sequence reach for C.3.
+    """
+    out = []
+    for info, rows, cfv, path in rows_by_group:
+        rows = sorted(rows)
+        weights, top = _scaled([(nc*nu, kc+ku) for (nc, kc), (nu, ku)
+                                in ((_dyadic(c), _dyadic(u)) for _, c, u, _ in rows)])
+        total = sum(weights)
+        if not total:
+            return 'Opponent root has zero counterfactual reach', []
+        if any(w < 0 for w in weights):
+            raise ValueError('Invalid opponent root group/probabilities/reach')
+        # alternate = cfv / (total / 2**top) - sum(max(0, av - v)).
+        terms = []
+        for _, _, v, av in path:
+            (nv, kv), (na, ka) = _dyadic(v), _dyadic(av)
+            (iv, ia), kk = _scaled([(nv, kv), (na, ka)])
+            terms.append((max(0, ia-iv), kk))
+        gift, kg = _scaled(terms) if terms else ([0], 0)
+        gift = sum(gift)
+        nf, kf = _dyadic(cfv)
+        num = (nf << (top+kg))-gift*total*(1 << kf)
+        den = (total << (kf+kg))
+        reach = _dyadic(rows[0][3])
+        if not 0 <= reach[0] <= (1 << reach[1]):
+            raise ValueError('Invalid opponent root group/probabilities/reach')
+        out.append((info, [(row[0], w/total) for row, w in zip(rows, weights)], num/den, reach))
+    out.sort(key=lambda g: g[0])
+    if len({g[0] for g in out}) != len(out):
+        raise ValueError('Root infosets must be nonempty and unique')
+    return None, out
+
+
+def resolve_alphas(reaches):
+    """C.3 resolve_distribution(...).alpha as floats, for groups whose
+    opponent sequence reaches are the given dyadic (n, k) pairs."""
+    count = len(reaches)
+    ints, _ = _scaled(reaches)
+    total = sum(ints)
+    if not total:
+        return [1/count]*count
+    return [(r*count+total)/(2*count*total) for r in ints]
+
+
+def carry_root_specs_reference(rows_by_group):
+    """The Fraction construction carry_root_specs reproduces (tests, audit)."""
+    from analysis.obscuro_resolve import GiftTerm, ReachGift
+    F = Fraction
+    rows_by_group = [(info, sorted(rows), cfv, path) for info, rows, cfv, path in rows_by_group]
+    weights = [[F(c)*F(u) for _, c, u, _ in rows] for _, rows, _, _ in rows_by_group]
+    if any(not sum(w, F(0)) for w in weights):
+        return 'Opponent root has zero counterfactual reach', [], []
+    groups, specs = [], []
+    for (info, rows, cfv, path), w in sorted(zip(rows_by_group, weights)):
+        normalizer = sum(w, F(0))
+        names = tuple('#%d' % h for h, *_ in rows)
+        terms = tuple(GiftTerm(j, a, F(v), F(av), max(F(0), F(av)-F(v))) for j, a, v, av in path)
+        chance = tuple((n, x/normalizer) for n, x in zip(names, w))
+        groups.append(RootGroup(info, names, chance,
+                                F(cfv)/normalizer-sum((t.contribution_us for t in terms), F(0)),
+                                F(rows[0][3]), 'retained old partial-profile conditional value minus reach gift (native)',
+                                ReachGift('native-tree', names, terms)))
+        specs.append((info, [(row[0], float(p)) for row, (_, p) in zip(rows, chance)]))
+    return None, groups, specs
+
+
 class IncrementalChessSession:
     def __init__(self, *, evaluator, max_nodes=10000, k=2, seed=0, min_roots=256, workers=1):
         if (not callable(evaluator) or type(max_nodes) is not int or max_nodes < 2
@@ -286,7 +373,6 @@ class IncrementalChessSession:
         carryover: knowledge-set subtree, complete opponent root groups with
         conditional values minus reach gifts, plus freshly sampled singleton
         roots). When retention is undefined the turn uses fresh roots only."""
-        from analysis.obscuro_resolve import GiftTerm, ReachGift
         total_started = time.monotonic()
         started = time.monotonic_ns()
         seed = self.seed+self.turn
@@ -295,30 +381,27 @@ class IncrementalChessSession:
         our = _infoset(0, belief.current_private)
         perspective = belief.perspective
         reset = None
+        marks = [('start', time.monotonic())]
         try:
             current, active, rows_by_group, _ = old_tree.retain(old_engine, our, self.k, False)
+            marks.append(('retain', time.monotonic()))
         except ValueError as error:
             # Incomplete old opponent group: like a zero-reach failure, keep the
             # previous value and build this turn from fresh singleton roots.
             reset, current, rows_by_group = str(error), [], []
-        F = Fraction
-        # Exact reach weights c*u, computed once per row.
-        rows_by_group = [(info, sorted(rows), cfv, path) for info, rows, cfv, path in rows_by_group]
-        weights = [[F(c)*F(u) for _, c, u, _ in rows] for _, rows, _, _ in rows_by_group]
-        if any(not sum(w, F(0)) for w in weights):
-            reset, current, rows_by_group, weights = 'Opponent root has zero counterfactual reach', [], [], []
-        groups, specs = [], []
-        self._debug_rows = rows_by_group
-        for (info, rows, cfv, path), w in sorted(zip(rows_by_group, weights)):
-            normalizer = sum(w, F(0))
-            names = tuple('#%d' % h for h, *_ in rows)
-            terms = tuple(GiftTerm(j, a, F(v), F(av), max(F(0), F(av)-F(v))) for j, a, v, av in path)
-            chance = tuple((n, x/normalizer) for n, x in zip(names, w))
-            groups.append(RootGroup(info, names, chance,
-                                    F(cfv)/normalizer-sum((t.contribution_us for t in terms), F(0)),
-                                    F(rows[0][3]), 'retained old partial-profile conditional value minus reach gift (native)',
-                                    ReachGift('native-tree', names, terms)))
-            specs.append((info, [(row[0], float(p)) for row, (_, p) in zip(rows, chance)]))
+        if not reset:
+            reset_zero, carried = carry_root_specs(rows_by_group)
+            if reset_zero:
+                reset, current, carried = reset_zero, [], []
+        else:
+            carried = []
+        if os.environ.get('OBSCURO_CARRY_CHECK') == '1' and rows_by_group:
+            ref_reset, ref_groups, ref_specs = carry_root_specs_reference(rows_by_group)
+            fast = [(i, c) for i, c, _, _ in carried]
+            if (ref_reset is None) == bool(reset) or (ref_reset is None and (
+                    fast != ref_specs or [a for _, _, a, _ in carried] != [float(g.alternate_us) for g in ref_groups])):
+                raise AssertionError('carry_root_specs differs from the Fraction reference')
+        marks.append(('retain_groups', time.monotonic()))
         from analysis.obscuro_state_belief import _successor_record
         represented = [_successor_record('#', r[0], (), tuple(r[1]))
                        for r in old_tree.records_of(current) if r is not None]
@@ -326,12 +409,15 @@ class IncrementalChessSession:
         # C.1: the subgame must hold min(min_roots, |P|) distinct states.
         # Count the states the retained histories cover, not the histories:
         # duplicates would otherwise leave possible states out of the solve.
+        marks.append(('records', time.monotonic()))
         covered = belief.represented_count(represented)
+        marks.append(('covered', time.monotonic()))
         need = max(0, min(self.min_roots, possible)-covered)
         sampled = belief.sample_roots(rng, need, represented)
+        marks.append(('sample', time.monotonic()))
         self._coverage = dict(retained_histories=len(current), retained_records=len(represented),
                               covered_states=covered)
-        new_roots = []
+        new_roots, new_infos = [], []
         for original in sampled:
             record = _singleton(original)
             value = Fraction(self.evaluator(record.board(), perspective))
@@ -339,19 +425,21 @@ class IncrementalChessSession:
                 raise ValueError('Root evaluator must be bounded')
             info = tuple(_infoset(p, record.private[p]) for p in (0, 1))
             alternate = new_root_alternate_us(value, self.previous_value)
-            groups.append(RootGroup(info[1], (record.history,), ((record.history, Fraction(1)),), alternate,
-                                    Fraction(1), 'C.1 new singleton: leaf/previous-search expectation minimum'))
+            new_infos.append(info[1])
             new_roots.append((record.fen, list(record.positions),
                               [(e.kind, e.value) for e in record.private[0].events],
                               [(e.kind, e.value) for e in record.private[1].events],
                               float(value), info[0], info[1], float(alternate)))
-        if not groups:
+        if not carried and not new_roots:
             raise ValueError('No current roots were retained or sampled')
-        alpha = dict(resolve_distribution(groups).alpha)
-        retained_specs = [(info, chance, float(g.alternate_us), float(alpha[g.infoset]))
-                          for (info, chance), g in zip(specs, groups)]
-        new_specs = [spec+(float(alpha[g.infoset]),) for spec, g in zip(new_roots, groups[len(specs):])]
-        self._debug_roots = (groups, alpha, specs, new_roots, current)
+        if not all(new_infos) or len(set(new_infos) | {g[0] for g in carried}) != len(carried)+len(new_infos):
+            raise ValueError('Root infosets must be nonempty and unique')
+        marks.append(('new_roots', time.monotonic()))
+        # C.3 resolve distribution: retained reaches, 1 for each new singleton.
+        alphas = resolve_alphas([g[3] for g in carried]+[(1, 0)]*len(new_roots))
+        marks.append(('resolve', time.monotonic()))
+        retained_specs = [(info, chance, alternate, a) for (info, chance, alternate, _), a in zip(carried, alphas)]
+        new_specs = [spec+(a,) for spec, a in zip(new_roots, alphas[len(carried):])]
         import fow_rust
         state = random.Random(seed).getstate()[1]
         engine = fow_rust.EqEngine(list(state[:624]), state[624])
@@ -359,12 +447,17 @@ class IncrementalChessSession:
         tree = old_tree.next_turn(old_engine, engine, retained_specs, new_specs, perspective,
                                   self.max_nodes, list(select[:624]), select[624])
         retained = tree.node_count-len(new_specs)
+        marks.append(('next_turn', time.monotonic()))
         del old_tree, old_engine
+        marks.append(('free_old', time.monotonic()))
         if tree.node_count > self.max_nodes:
             raise ResourceLimit('Retained model exceeds search bound; no histories were discarded')
         tree.expand_initial(engine, our, self._native_evaluators()[0])
+        marks.append(('expand_initial', time.monotonic()))
         setup_seconds = (time.monotonic_ns()-started)/10**9
         phases = dict(prepare=time.monotonic()-total_started)
+        # Telemetry: seconds per carryover setup step.
+        phases.update(('prep_'+name, t-marks[i][1]) for i, (name, t) in enumerate(marks[1:]))
         phase_started = time.monotonic()
         key = tree.root_key(our)
         timed = []

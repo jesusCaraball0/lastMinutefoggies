@@ -120,6 +120,15 @@ def fallback_move(tracker, side, rng):
     return max(moves, key=score)
 
 
+def advance_all(holder, queued):
+    """Apply queued (view, own_action) steps to holder[0] in order, popping each
+    one applied; on an error holder[0] is the belief after the last applied step."""
+    while queued:
+        view, own_action = queued[0]
+        holder[0] = holder[0].advance(view, own_action=own_action)
+        queued.pop(0)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--stockfish', type=Path, default=ROOT / 'bin/stockfish')
@@ -131,13 +140,15 @@ def main(argv=None):
     p.add_argument('--min-roots', type=int, default=256)
     p.add_argument('--belief-memory-gb', type=float, default=0.5,
                    help='belief state cap at 1,150 B/state; a step peaks near 2.5 KB/state')
-    p.add_argument('--max-nodes', type=int, default=400000)
+    p.add_argument('--max-nodes', type=int, default=800000)
     p.add_argument('--emergency-seconds', type=float, default=8.0,
                    help='below this clock, play the fallback move without searching')
     p.add_argument('--margin-seconds', type=float, default=0.35)
     p.add_argument('--max-failures', type=int, default=3)
     p.add_argument('--belief-seconds-max', type=float, default=12.0,
                    help='time allowance for one move\'s belief steps (sampled-belief recovery)')
+    p.add_argument('--belief-rescue-seconds', type=float, default=60.0,
+                   help='longest exact belief replay after a failed resample (capped at a third of the clock)')
     p.add_argument('--rss-soft-gb', type=float, default=2.6,
                    help='above this, drop the carried tree and caches before searching')
     p.add_argument('--rss-hard-gb', type=float, default=3.2,
@@ -246,23 +257,37 @@ def main(argv=None):
                         raise SkipSearch('resident memory %.0f MiB over the hard limit' % (rss / 2**20))
                     belief_started = time.monotonic()
                     # A sampled belief's recovery can explode; cap it so it costs
-                    # the search for the game, not the game on time.
-                    type(belief).deadline = belief_started + max(
-                        3.0, min(args.belief_seconds_max, (remaining - args.emergency_seconds) / 4))
+                    # at most the search for the game, not the game on time.
+                    first = max(3.0, min(args.belief_seconds_max, (remaining - args.emergency_seconds) / 4))
+                    type(belief).deadline = belief_started + first
+                    holder = [belief]
                     try:
-                        while queued:
-                            view, own_action = queued[0]
-                            belief = belief.advance(view, own_action=own_action)
-                            queued.pop(0)
+                        try:
+                            advance_all(holder, queued)
+                        finally:
+                            belief = holder[0]
                     except ResourceLimit as limit:
                         if getattr(belief, 'anchor', None) is None:
                             raise
-                        # Sampled belief whose exact recovery ran out of time:
-                        # re-derive a smaller sample from the anchor instead.
-                        type(belief).deadline = time.monotonic() + args.belief_seconds_max / 2
                         info.update(belief_recovery=repr(limit))
-                        belief = belief.resample(queued, seed=ply)
-                        queued.clear()
+                        try:
+                            # Re-derive a smaller sample from the anchor.
+                            type(belief).deadline = time.monotonic() + args.belief_seconds_max / 2
+                            belief = belief.resample(queued, seed=ply)
+                            queued.clear()
+                        except Exception as resample_error:
+                            # Last resort while the clock allows: the exact replay
+                            # with a longer allowance (one stall took 20 s unloaded).
+                            left = remaining - (time.monotonic() - started) - args.emergency_seconds
+                            longer = min(args.belief_rescue_seconds, left / 3)
+                            info.update(belief_resample_error=repr(resample_error), belief_rescue_allowance=longer)
+                            if longer <= first:
+                                raise
+                            type(belief).deadline = time.monotonic() + longer
+                            try:
+                                advance_all(holder, queued)
+                            finally:
+                                belief = holder[0]
                         info.update(belief_recovery_seconds=time.monotonic() - belief_started)
                     belief_seconds = time.monotonic() - belief_started
                     available = remaining - (time.monotonic() - started) - args.margin_seconds

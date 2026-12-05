@@ -419,6 +419,13 @@ class ThreadedSearchInvariants(unittest.TestCase):
                                  tuple(_infoset_from_scratch(p, expected.private[p]) for p in (0, 1)))
                 if native.nodes[h].role in ('leaf', 'terminal'):
                     self.assertTrue(-1 <= native.nodes[h].value_us <= 1)
+            # Leaves published natively store no record; the derived one matches.
+            index = {h: i for i, h in enumerate(hist)}
+            leaves = [h for h in rng.sample(new, min(300, len(new))) if native.nodes[h].role == 'leaf']
+            self.assertTrue(leaves)
+            for h, got in zip(leaves, tree.records_of([index[h] for h in leaves])):
+                record = native.records[h]
+                self.assertEqual(got, (record.fen, [tuple(p) for p in record.positions]))
             # Profile is a distribution at every acting infoset.
             for key, policy in native.current_policy_float().items():
                 self.assertTrue(math.isclose(sum(policy.values()), 1.0, abs_tol=1e-9))

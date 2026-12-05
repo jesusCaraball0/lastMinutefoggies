@@ -195,6 +195,8 @@ class IncrementalChessSession:
     def _run_tree(self, tree, engine, labels, started, budget, iterations, timed, iset):
         from analysis.obscuro_workers import GrowingWorkerError
         elapsed0 = (time.monotonic_ns()-started)/10**9
+        # The publication log is only replayed by the audit path; it costs ~750 B per node.
+        tree.set_keep_log(os.environ.get('OBSCURO_NATIVE_AUDIT') == '1')
         status = tree.search(engine, self._native_evaluators(), elapsed0,
                              budget*float(os.environ.get('OBSCURO_EXPAND_FRACTION', '.9')), budget, budget,
                              iterations, max(iterations*100, 1000),

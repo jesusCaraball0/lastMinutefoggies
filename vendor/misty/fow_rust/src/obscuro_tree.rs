@@ -152,7 +152,6 @@ struct ChildOut {
     value: f64,
     actor: u8,
     info: [String; 2],
-    payload: Option<Arc<Payload>>,
 }
 
 /// ChessExpander(strict=False)(history) for one record.
@@ -196,15 +195,6 @@ fn expand(p: &Payload, perspective: bool, eval: &mut SfEval) -> Result<Vec<Child
                 (false, 0.0, if c.turn == perspective { 0 } else { 1 })
             }
         };
-        let payload = if terminal {
-            None
-        } else {
-            Some(Arc::new(Payload {
-                fen: c.fen.clone(),
-                chain: Some(Arc::new(Chain { key: key.clone(), prev: p.chain.clone() })),
-                private,
-            }))
-        };
         out.push(ChildOut {
             action: c.uci,
             fen: c.fen,
@@ -215,7 +205,6 @@ fn expand(p: &Payload, perspective: bool, eval: &mut SfEval) -> Result<Vec<Child
             value,
             actor: child_actor,
             info,
-            payload,
         });
     }
     if !pending.is_empty() {
@@ -228,6 +217,26 @@ fn expand(p: &Payload, perspective: bool, eval: &mut SfEval) -> Result<Vec<Child
         }
     }
     Ok(out)
+}
+
+/// The record of a non-terminal child `slot` of `p`, exactly as expand() builds
+/// it. Leaves created by a publication store no record of their own (it is
+/// ~500 B per leaf); it is derived from the expanded parent when needed.
+fn derive(p: &Payload, slot: u32, perspective: bool) -> Result<Payload, String> {
+    let c = children_of(&p.fen)?.into_iter().nth(slot as usize).ok_or("child slot out of range")?;
+    let parent_white = p.fen.split(' ').nth(1) == Some("w");
+    let actor: usize = if parent_white == perspective { 0 } else { 1 };
+    let key = PosKey { placement: c.placement, turn: c.turn, rights: c.rights, ep: c.key_ep };
+    if c.king_capturable || occurrences(&p.chain, &key) + 1 >= 3 || c.halfmove >= 100 || !c.has_moves {
+        return Err("derived record of a terminal child".into());
+    }
+    let mut private = p.private.clone();
+    private[actor].push("own_action", &c.uci);
+    let obs = if perspective { [&c.obs_white, &c.obs_black] } else { [&c.obs_black, &c.obs_white] };
+    for player in 0..2 {
+        private[player].push("observation", obs[player]);
+    }
+    Ok(Payload { fen: c.fen, chain: Some(Arc::new(Chain { key, prev: p.chain.clone() })), private })
 }
 
 // ---------------------------------------------------------------------------
@@ -749,7 +758,7 @@ struct TNode {
     children: Vec<u32>,
     probs: Vec<f64>,
     payload: Option<Arc<Payload>>,
-    /// Both players' infoset strings (ids into TreeState::info_strs).
+    /// Both players' infoset strings (ids into TreeState::info).
     info: [u32; 2],
 }
 
@@ -794,7 +803,8 @@ struct TreeState {
     is_new: Vec<bool>,
     /// New nodes grouped by parent (NONE = frontier roots).
     new_groups: FxHashMap<u32, Vec<u32>>,
-    intern: FxHashMap<(u8, String), u32>,
+    /// (player, info table id) -> engine infoset.
+    intern: FxHashMap<(u8, u32), u32>,
     next_iset: u32,
     added_infosets: Vec<(u8, String, u32)>,
     labels: FxHashMap<u32, Vec<String>>,
@@ -816,14 +826,16 @@ struct TreeState {
     /// (parent tree index, first child tree index, first native child id, children)
     log: Vec<(u32, u32, u32, Vec<ChildOut>)>,
     log_cursor: usize,
-    info_strs: Vec<String>,
-    info_ids: FxHashMap<String, u32>,
+    info: InfoTable,
     timed: Vec<(f64, Vec<u32>)>,
     status: Status,
     scratch: PassScratch,
     fast_pass: bool,
     /// Engine nodes promoted since the last fast pass.
     dirty: Vec<u32>,
+    /// Record publications for take_log / retain(entries=True). The live
+    /// search turns this off: the log holds every child's strings (~750 B/node).
+    keep_log: bool,
 }
 
 enum Published {
@@ -832,26 +844,71 @@ enum Published {
     NodeLimit,
 }
 
+/// Infoset strings, each stored once and found by a 64-bit hash; the rare
+/// hash collision falls back to a string-keyed map.
+#[derive(Default)]
+struct InfoTable {
+    strs: Vec<String>,
+    by_hash: FxHashMap<u64, u32>,
+    clash: FxHashMap<String, u32>,
+}
+
+impl InfoTable {
+    fn hash(s: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        s.hash(&mut h);
+        h.finish()
+    }
+
+    fn get(&self, s: &str) -> Option<u32> {
+        match self.by_hash.get(&Self::hash(s)) {
+            Some(&i) if self.strs[i as usize] == s => Some(i),
+            Some(_) => self.clash.get(s).copied(),
+            None => None,
+        }
+    }
+
+    fn id(&mut self, s: &str) -> u32 {
+        if let Some(i) = self.get(s) {
+            return i;
+        }
+        let i = self.strs.len() as u32;
+        self.strs.push(s.to_string());
+        match self.by_hash.entry(Self::hash(s)) {
+            std::collections::hash_map::Entry::Vacant(e) => { e.insert(i); }
+            std::collections::hash_map::Entry::Occupied(_) => { self.clash.insert(s.to_string(), i); }
+        }
+        i
+    }
+
+    fn str(&self, i: u32) -> &str {
+        &self.strs[i as usize]
+    }
+}
+
 impl TreeState {
     fn intern(&mut self, player: u8, info: &str) -> u32 {
-        if let Some(&i) = self.intern.get(&(player, info.to_string())) {
+        let id = self.info.id(info);
+        if let Some(&i) = self.intern.get(&(player, id)) {
             return i;
         }
         let i = self.next_iset;
         self.next_iset += 1;
-        self.intern.insert((player, info.to_string()), i);
-        self.added_infosets.push((player, info.to_string(), i));
+        self.intern.insert((player, id), i);
+        if self.keep_log {
+            self.added_infosets.push((player, info.to_string(), i));
+        }
         i
     }
 
+    /// Engine infoset of `player` for an infoset string, if interned.
+    fn interned(&self, player: u8, info: &str) -> Option<u32> {
+        self.info.get(info).and_then(|id| self.intern.get(&(player, id)).copied())
+    }
+
     fn info_id(&mut self, s: &str) -> u32 {
-        if let Some(&i) = self.info_ids.get(s) {
-            return i;
-        }
-        let i = self.info_strs.len() as u32;
-        self.info_strs.push(s.to_string());
-        self.info_ids.insert(s.to_string(), i);
-        i
+        self.info.id(s)
     }
 
     fn add_new(&mut self, h: u32) {
@@ -1036,11 +1093,14 @@ impl TreeState {
     }
 
     /// NativeGrowingSearch.publish_expansion (non-strict).
-    fn publish(&mut self, eng: &mut EqEngine, h: u32, kids: Vec<ChildOut>) -> Result<Published, String> {
-        self.publish_as(eng, h, kids, false)
+    fn publish(&mut self, eng: &mut EqEngine, h: u32, kids: Vec<ChildOut>, own: Option<Arc<Payload>>) -> Result<Published, String> {
+        self.publish_as(eng, h, kids, false, own)
     }
 
-    fn publish_as(&mut self, eng: &mut EqEngine, h: u32, kids: Vec<ChildOut>, initial: bool) -> Result<Published, String> {
+    /// `own` is h's record when h had none stored (a derived leaf): an expanded
+    /// node keeps its record so its children can derive theirs.
+    fn publish_as(&mut self, eng: &mut EqEngine, h: u32, kids: Vec<ChildOut>, initial: bool,
+                  own: Option<Arc<Payload>>) -> Result<Published, String> {
         if self.nodes[h as usize].role != LEAF {
             return Ok(Published::Duplicate);
         }
@@ -1106,7 +1166,7 @@ impl TreeState {
                 iset: child_isets[i],
                 children: Vec::new(),
                 probs: Vec::new(),
-                payload: c.payload.clone(),
+                payload: None,
                 info,
             });
             self.is_new.push(false);
@@ -1116,10 +1176,14 @@ impl TreeState {
         let parent = &mut self.nodes[h as usize];
         parent.role = if actor == 0 { US } else { OPP };
         parent.children = ids;
+        if parent.payload.is_none() {
+            parent.payload = own;
+        }
         self.revision += 1;
         // Payloads are not needed in the log (Python rebuilds records).
-        let kids = kids.into_iter().map(|mut c| { c.payload = None; c }).collect();
-        self.log.push((h, first_child, first_native, kids));
+        if self.keep_log {
+            self.log.push((h, first_child, first_native, kids));
+        }
         Ok(Published::Done)
     }
 
@@ -1221,7 +1285,7 @@ impl TreeState {
             }
         }
         let mut out = Retained::default();
-        let Some(&our) = self.info_ids.get(our_info) else { return Ok(out) };
+        let Some(our) = self.info.get(our_info) else { return Ok(out) };
         let current: Vec<u32> = (0..n as u32).filter(|&h| {
             let node = &self.nodes[h as usize];
             node.info[0] == our && (node.role == US || (node.role == LEAF && node.actor == 0))
@@ -1325,10 +1389,10 @@ impl TreeState {
                 // barely lower the alternate.
                 let nj: f64 = members[&info].iter().map(|&h| { let r = reach[h as usize]; r.0 * r.1 }).sum();
                 let (c, a) = if nj > 0.0 { (c / nj, actions[slot] / nj) } else { (0.0, 0.0) };
-                terms.push((self.info_strs[info as usize].clone(), label, c, a));
+                terms.push((self.info.str(info).to_string(), label, c, a));
             }
             let rows = hs.iter().map(|&h| { let r = reach[h as usize]; (h, r.0, r.1, r.2) }).collect();
-            out.groups.push((self.info_strs[j as usize].clone(), rows, cfv, terms));
+            out.groups.push((self.info.str(j).to_string(), rows, cfv, terms));
         }
         // Publications on the paths to, and inside, the retained subtree.
         let mut needed = active.clone();
@@ -1356,13 +1420,29 @@ impl TreeState {
             rms: RootRms { r: Vec::new(), last: Vec::new(), mm_r: Vec::new(), mm_last: Vec::new() },
             root_stats: Stats::new(0), stats: FxHashMap::default(), last_margins: Vec::new(),
             last_values: Vec::new(), iteration: 0, revision: 0, perspective, max_nodes, rng,
-            log: Vec::new(), log_cursor: 0, info_strs: Vec::new(), info_ids: FxHashMap::default(),
-            timed: Vec::new(), status: Status::default(), scratch: PassScratch::default(), fast_pass: true, dirty: Vec::new(),
+            log: Vec::new(), log_cursor: 0, info: InfoTable::default(),
+            timed: Vec::new(), status: Status::default(), scratch: PassScratch::default(), fast_pass: true, dirty: Vec::new(), keep_log: true,
+        }
+    }
+
+    /// h's record: stored, or derived from its expanded parent.
+    fn payload_of(&self, h: u32) -> Result<Option<Arc<Payload>>, String> {
+        let n = &self.nodes[h as usize];
+        if let Some(p) = &n.payload {
+            return Ok(Some(p.clone()));
+        }
+        if n.role == TERMINAL || n.parent == NONE {
+            return Ok(None);
+        }
+        match &self.nodes[n.parent as usize].payload {
+            Some(pp) => Ok(Some(Arc::new(derive(pp, n.slot, self.perspective)?))),
+            None => Ok(None),
         }
     }
 
     fn record_of(&self, h: u32) -> Option<(String, Vec<(String, bool, u64, Option<u8>)>)> {
-        let p = self.nodes[h as usize].payload.as_ref()?;
+        let p = self.payload_of(h).ok()??;
+        let p = &p;
         let mut keys = Vec::new();
         let mut cur = p.chain.as_ref();
         while let Some(c) = cur {
@@ -1378,20 +1458,22 @@ impl TreeState {
     fn copy_from(&mut self, old: &TreeState, oe: &EqEngine, ne: &mut EqEngine, h: u32, parent: u32,
                  slot: u32, seeded: &mut std::collections::HashSet<u32>) -> PyResult<(u32, u32)> {
         let on = &old.nodes[h as usize];
-        let info = [self.info_id(&old.info_strs[on.info[0] as usize]), self.info_id(&old.info_strs[on.info[1] as usize])];
+        let info = [self.info_id(old.info.str(on.info[0])), self.info_id(old.info.str(on.info[1]))];
         let idx = self.nodes.len() as u32;
+        // A copied root has no parent to derive its record from.
+        let payload = if parent == NONE { old.payload_of(h).map_err(PyValueError::new_err)? } else { on.payload.clone() };
         self.nodes.push(TNode { native: 0, parent, slot, role: on.role, actor: on.actor, iset: 0,
-                                children: Vec::new(), probs: on.probs.clone(), payload: on.payload.clone(), info });
+                                children: Vec::new(), probs: on.probs.clone(), payload, info });
         self.is_new.push(false);
         let v = oe.nodes[on.native as usize].leaf_value;
         let (native, iset) = match on.role {
             TERMINAL => (ne.add_node(true, true, v, v, 0), 0),
             LEAF => {
-                let iset = self.intern(on.actor, &old.info_strs[on.info[on.actor as usize] as usize]);
+                let iset = self.intern(on.actor, old.info.str(on.info[on.actor as usize]));
                 (ne.add_node(on.actor == 0, false, v, 0.0, iset), iset)
             }
             US | OPP => {
-                let iset = self.intern(on.actor, &old.info_strs[on.info[on.actor as usize] as usize]);
+                let iset = self.intern(on.actor, old.info.str(on.info[on.actor as usize]));
                 let native = ne.add_node(on.actor == 0, false, 0.0, 0.0, iset);
                 let mut kids = Vec::new();
                 let mut natives = Vec::new();
@@ -1452,10 +1534,13 @@ impl TreeState {
 
 struct Task {
     h: u32,
+    /// h's record, or its parent's when `slot` is set (derive h's first).
     payload: Arc<Payload>,
+    slot: Option<u32>,
 }
 
-type TaskResult = (u32, Result<Vec<ChildOut>, String>, f64);
+/// (leaf, children, seconds, the leaf's record when it was derived).
+type TaskResult = (u32, Result<Vec<ChildOut>, String>, f64, Option<Arc<Payload>>);
 
 fn expander_loop(rx: Arc<Mutex<Receiver<Task>>>, tx: Sender<TaskResult>, stop: Arc<AtomicBool>,
                  mut eval: SfEval, perspective: bool) -> SfEval {
@@ -1467,8 +1552,17 @@ fn expander_loop(rx: Arc<Mutex<Receiver<Task>>>, tx: Sender<TaskResult>, stop: A
         match task {
             Ok(t) => {
                 let t0 = Instant::now();
-                let res = expand(&t.payload, perspective, &mut eval);
-                if tx.send((t.h, res, t0.elapsed().as_secs_f64())).is_err() {
+                let (res, own) = match t.slot {
+                    None => (expand(&t.payload, perspective, &mut eval), None),
+                    Some(slot) => match derive(&t.payload, slot, perspective) {
+                        Ok(p) => {
+                            let p = Arc::new(p);
+                            (expand(&p, perspective, &mut eval), Some(p))
+                        }
+                        Err(e) => (Err(e), None),
+                    },
+                };
+                if tx.send((t.h, res, t0.elapsed().as_secs_f64(), own)).is_err() {
                     break;
                 }
             }
@@ -1517,7 +1611,7 @@ impl Loop<'_> {
         self.p.elapsed0 + self.t0.elapsed().as_secs_f64()
     }
 
-    fn publish_result(&mut self, (h, res, secs): TaskResult) {
+    fn publish_result(&mut self, (h, res, secs, own): TaskResult) {
         self.inflight.remove(&h);
         let kids = match res {
             Ok(k) => k,
@@ -1531,7 +1625,7 @@ impl Loop<'_> {
         self.st.status.expand_seconds += secs;
         self.ema_expand = if self.ema_expand == 0.0 { secs } else { 0.9 * self.ema_expand + 0.1 * secs };
         let t = Instant::now();
-        match self.st.publish(self.eng, h, kids) {
+        match self.st.publish(self.eng, h, kids, own) {
             Ok(Published::Done) => {
                 self.st.status.publications += 1;
                 let now = self.elapsed();
@@ -1598,9 +1692,12 @@ impl Loop<'_> {
                 self.st.status.duplicates += 1;
                 continue;
             }
-            let payload = match &self.st.nodes[h as usize].payload {
-                Some(p) => p.clone(),
-                None => {
+            let n = &self.st.nodes[h as usize];
+            let task = match (&n.payload, n.parent) {
+                (Some(p), _) => Task { h, payload: p.clone(), slot: None },
+                (None, parent) if parent != NONE && self.st.nodes[parent as usize].payload.is_some() =>
+                    Task { h, payload: self.st.nodes[parent as usize].payload.clone().unwrap(), slot: Some(n.slot) },
+                _ => {
                     self.st.status.errors.push("Selected leaf has no record".into());
                     self.stop.store(true, Ordering::Release);
                     break;
@@ -1608,7 +1705,7 @@ impl Loop<'_> {
             };
             self.inflight.insert(h);
             if let Some(tx) = &self.tasks {
-                let _ = tx.send(Task { h, payload });
+                let _ = tx.send(task);
             }
         }
         self.st.status.max_inflight = self.st.status.max_inflight.max(self.inflight.len());
@@ -1730,19 +1827,9 @@ impl ObscuroTree {
         }
         let count = nodes.len();
         let mut tnodes = Vec::with_capacity(count);
-        let mut info_strs: Vec<String> = Vec::new();
-        let mut info_ids: FxHashMap<String, u32> = FxHashMap::default();
-        let mut sid = |s: String| -> u32 {
-            if let Some(&i) = info_ids.get(&s) {
-                return i;
-            }
-            let i = info_strs.len() as u32;
-            info_ids.insert(s.clone(), i);
-            info_strs.push(s);
-            i
-        };
+        let mut info = InfoTable::default();
         for (parent, slot, role, actor, native, iset, children, probs, i0, i1) in nodes {
-            let info = [sid(i0), sid(i1)];
+            let ids = [info.id(&i0), info.id(&i1)];
             if role > CHANCE || children.iter().any(|&c| c as usize >= count) {
                 return Err(PyValueError::new_err("bad node spec"));
             }
@@ -1756,7 +1843,7 @@ impl ObscuroTree {
                 children,
                 probs,
                 payload: None,
-                info,
+                info: ids,
             });
         }
         for (idx, fen, positions, e0, e1) in payloads {
@@ -1768,7 +1855,7 @@ impl ObscuroTree {
             node.payload = Some(Arc::new(Payload { fen, chain, private: [Priv::from_events(&e0), Priv::from_events(&e1)] }));
         }
         let next_iset = infosets.iter().map(|(_, _, i)| i + 1).max().unwrap_or(0);
-        let intern = infosets.into_iter().map(|(p, s, i)| ((p, s), i)).collect();
+        let intern = infosets.into_iter().map(|(p, s, i)| ((p, info.id(&s)), i)).collect();
         let n_groups = groups.len();
         let groups: Vec<Group> = groups.into_iter()
             .map(|(key, chance, alternate, alpha)| Group { key, chance, alternate, alpha }).collect();
@@ -1802,8 +1889,8 @@ impl ObscuroTree {
             rng: Mt19937::from_state(&rng_words, rng_index),
             log: Vec::new(),
             log_cursor: 0,
-            info_strs,
-            info_ids,
+            keep_log: true,
+            info,
             timed: Vec::new(),
             status: Status::default(),
             scratch: PassScratch::default(),
@@ -1844,7 +1931,10 @@ impl ObscuroTree {
     /// Expand and publish one leaf with a caller-owned evaluator. Returns
     /// "done", "duplicate" or "node-limit".
     fn expand_publish(&mut self, h: u32, evaluator: &Bound<'_, ObscuroSfEvaluator>) -> PyResult<&'static str> {
-        let payload = self.st.nodes.get(h as usize).and_then(|n| n.payload.clone())
+        if h as usize >= self.st.nodes.len() {
+            return Err(PyValueError::new_err("not an expandable leaf"));
+        }
+        let payload = self.st.payload_of(h).map_err(PyValueError::new_err)?
             .ok_or_else(|| PyValueError::new_err("not an expandable leaf"))?;
         let kids = {
             let mut ev = evaluator.borrow_mut();
@@ -1853,7 +1943,7 @@ impl ObscuroTree {
         };
         self.eng()?;
         let mut eng = self.engine.take().unwrap();
-        let r = self.st.publish(&mut eng, h, kids);
+        let r = self.st.publish(&mut eng, h, kids, Some(payload));
         self.engine = Some(eng);
         match r.map_err(PyValueError::new_err)? {
             Published::Done => Ok("done"),
@@ -1920,10 +2010,13 @@ impl ObscuroTree {
     /// id, [(action, fen, placement, turn, rights, key_ep, obs_white,
     /// obs_black, value, actor or -1 for terminal, info0, info1)]).
     #[allow(clippy::type_complexity)]
-    fn take_log(&mut self) -> Vec<LogEntry> {
+    fn take_log(&mut self) -> PyResult<Vec<LogEntry>> {
+        if !self.st.keep_log {
+            return Err(PyRuntimeError::new_err("publication log is off (set_keep_log(False))"));
+        }
         let start = self.st.log_cursor;
         self.st.log_cursor = self.st.log.len();
-        self.st.log[start..].iter().map(log_entry).collect()
+        Ok(self.st.log[start..].iter().map(log_entry).collect())
     }
 
     fn frontier_values(&self) -> PyResult<Vec<f64>> {
@@ -1958,12 +2051,91 @@ impl ObscuroTree {
         (max, if count > 0 { sum as f64 / count as f64 } else { 0.0 }, self.st.labels.len())
     }
 
+    /// Estimated heap bytes by category (diagnostics for the node-size work).
+    /// Each allocation is charged its capacity plus 16 bytes of allocator overhead.
+    fn memory_report(&self, engine: &Bound<'_, EqEngine>) -> Vec<(String, usize)> {
+        use std::mem::size_of;
+        fn s(x: &String) -> usize { if x.capacity() > 0 { x.capacity() + 16 } else { 0 } }
+        fn v<T>(x: &Vec<T>) -> usize { if x.capacity() > 0 { x.capacity() * size_of::<T>() + 16 } else { 0 } }
+        let st = &self.st;
+        let mut out: Vec<(String, usize)> = Vec::new();
+        out.push(("tree.nodes".into(), v(&st.nodes)));
+        out.push(("tree.node_vecs".into(), st.nodes.iter().map(|n| v(&n.children) + v(&n.probs)).sum()));
+        let mut seen = std::collections::HashSet::new();
+        let (mut pay, mut chain, mut payn) = (0usize, 0usize, 0usize);
+        let mut expanded_pay = 0usize;
+        for n in &st.nodes {
+            if let Some(p) = &n.payload {
+                if seen.insert(Arc::as_ptr(p) as usize) {
+                    let b = 16 + size_of::<Payload>() + 16 + s(&p.fen);
+                    pay += b;
+                    payn += 1;
+                    if !n.children.is_empty() { expanded_pay += b; }
+                    if let Some(c) = &p.chain {
+                        if seen.insert(Arc::as_ptr(c) as usize) {
+                            chain += 16 + size_of::<Chain>() + 16 + s(&c.key.placement);
+                        }
+                    }
+                }
+            }
+        }
+        out.push(("tree.payloads".into(), pay));
+        out.push(("tree.payloads_on_expanded".into(), expanded_pay));
+        out.push(("tree.payload_count".into(), payn));
+        out.push(("tree.chains".into(), chain));
+        let mut log = v(&st.log);
+        for e in &st.log {
+            log += v(&e.3);
+            for c in &e.3 {
+                log += s(&c.action) + s(&c.fen) + s(&c.key.placement) + s(&c.obs_white) + s(&c.obs_black)
+                    + s(&c.info[0]) + s(&c.info[1]);
+            }
+        }
+        out.push(("tree.log".into(), log));
+        let entry = |k: usize, val: usize| (k + val + 1) * 8 / 7; // hashbrown slots incl. control bytes
+        out.push(("tree.info_strs".into(), v(&st.info.strs) + st.info.strs.iter().map(s).sum::<usize>()));
+        out.push(("tree.info_ids".into(), st.info.by_hash.capacity() * entry(8, 4)
+                  + st.info.clash.keys().map(s).sum::<usize>()));
+        out.push(("tree.intern".into(), st.intern.capacity() * entry(8, 4)));
+        out.push(("tree.added_infosets".into(), v(&st.added_infosets)
+                  + st.added_infosets.iter().map(|x| s(&x.1)).sum::<usize>()));
+        out.push(("tree.labels".into(), st.labels.capacity() * entry(4, size_of::<Vec<String>>())
+                  + st.labels.values().map(|l| v(l) + l.iter().map(s).sum::<usize>()).sum::<usize>()));
+        out.push(("tree.stats".into(), st.stats.capacity() * entry(4, size_of::<Stats>())
+                  + st.stats.values().map(|x| v(&x.chosen) + v(&x.sum) + v(&x.sum_sq)).sum::<usize>()));
+        out.push(("tree.is_new+new_groups".into(), v(&st.is_new) + st.new_groups.values().map(v).sum::<usize>()));
+        let sc = &st.scratch;
+        out.push(("tree.scratch".into(), v(&sc.contrib) + sc.contrib.iter().map(|c| v(&c.acts) + v(&c.strategy)).sum::<usize>()
+                  + v(&sc.touched) + v(&sc.cnodes) + v(&sc.children) + v(&sc.keys) + v(&sc.probs) + v(&sc.has_actions)));
+        let eng = engine.borrow();
+        out.push(("engine.nodes".into(), v(&eng.nodes)));
+        out.push(("engine.node_vecs".into(), eng.nodes.iter().map(|n| v(&n.child_keys) + v(&n.child_nodes)
+                  + n.chance.as_ref().map(v).unwrap_or(0)).sum()));
+        out.push(("engine.infosets".into(), v(&eng.infosets)));
+        out.push(("engine.infoset_actions".into(), eng.infosets.iter().map(|i| if i.actions.capacity() > 0 {
+                  i.actions.capacity() * entry(4, size_of::<crate::ActionStats>()) + 16 } else { 0 }).sum()));
+        out.push(("count.nodes".into(), st.nodes.len()));
+        out.push(("count.engine_nodes".into(), eng.nodes.len()));
+        out.push(("count.engine_infosets".into(), eng.infosets.len()));
+        out.push(("count.info_strs".into(), st.info.strs.len()));
+        out.push(("size.TNode".into(), size_of::<TNode>()));
+        out.push(("size.EqNode".into(), size_of::<crate::EqNode>()));
+        out.push(("size.EqInfoset".into(), size_of::<crate::EqInfoset>()));
+        out.push(("size.ActionStats".into(), size_of::<crate::ActionStats>()));
+        out.push(("size.Payload".into(), size_of::<Payload>()));
+        out.push(("size.ChildOut".into(), size_of::<ChildOut>()));
+        out
+    }
+
     /// Carryover data for the next turn (see TreeState::retain). Errors:
     /// ValueError for incomplete groups (as the Python path).
     #[allow(clippy::type_complexity)]
     #[pyo3(signature = (engine, our_info, k, entries=true))]
     fn retain(&self, engine: &Bound<'_, EqEngine>, our_info: &str, k: usize, entries: bool)
         -> PyResult<(Vec<u32>, Vec<u32>, Vec<(String, Vec<(u32, f64, f64, f64)>, f64, Vec<(String, String, f64, f64)>)>, Vec<(u32, u32, LogEntry)>)> {
+        if entries && !self.st.keep_log {
+            return Err(PyRuntimeError::new_err("retain(entries=True) needs the publication log"));
+        }
         let r = self.st.retain(&engine.borrow(), our_info, k).map_err(PyValueError::new_err)?;
         let entries = if !entries { Vec::new() } else { r.entries.iter().map(|&i| {
             let e = &self.st.log[i];
@@ -2039,7 +2211,7 @@ impl ObscuroTree {
     /// first current boundary leaf. Returns whether an expansion happened.
     fn expand_initial(&mut self, engine: &Bound<'_, EqEngine>, our_info: &str,
                       evaluator: &Bound<'_, ObscuroSfEvaluator>) -> PyResult<bool> {
-        let Some(&our) = self.st.info_ids.get(our_info) else {
+        let Some(our) = self.st.info.get(our_info) else {
             return Err(PyValueError::new_err("our infoset is not in the tree"));
         };
         if self.st.nodes.iter().any(|n| n.info[0] == our && n.role == US) {
@@ -2049,14 +2221,14 @@ impl ObscuroTree {
             let n = &self.st.nodes[h as usize];
             n.info[0] == our && n.role == LEAF && n.actor == 0
         }).ok_or_else(|| PyValueError::new_err("no current boundary to initialize"))?;
-        let payload = self.st.nodes[h as usize].payload.clone().ok_or_else(|| PyValueError::new_err("no record"))?;
+        let payload = self.st.payload_of(h).map_err(PyValueError::new_err)?.ok_or_else(|| PyValueError::new_err("no record"))?;
         let kids = {
             let mut ev = evaluator.borrow_mut();
             let e = ev.inner.as_mut().ok_or_else(|| PyValueError::new_err("closed evaluator"))?;
             expand(&payload, self.st.perspective, e).map_err(PyRuntimeError::new_err)?
         };
         let mut eng = take_engine(engine);
-        let r = self.st.publish_as(&mut eng, h, kids, true);
+        let r = self.st.publish_as(&mut eng, h, kids, true, Some(payload));
         put_engine(engine, eng);
         match r.map_err(PyValueError::new_err)? {
             Published::Done => Ok(true),
@@ -2071,7 +2243,7 @@ impl ObscuroTree {
     fn decision_data(&self, engine: &Bound<'_, EqEngine>, our_info: &str)
         -> PyResult<(Vec<String>, Vec<f64>, Vec<f64>, Vec<f64>, f64)> {
         let eng = engine.borrow();
-        let iset = *self.st.intern.get(&(0, our_info.to_string()))
+        let iset = self.st.interned(0, our_info)
             .ok_or_else(|| PyValueError::new_err("our infoset is not in the tree"))?;
         let labels = self.st.labels.get(&iset).cloned()
             .ok_or_else(|| PyValueError::new_err("our infoset is not expanded"))?;
@@ -2101,13 +2273,29 @@ impl ObscuroTree {
 
     /// (engine infoset, action labels) of our infoset, if it is expanded.
     fn root_key(&self, our_info: &str) -> Option<(u32, Vec<String>)> {
-        let iset = *self.st.intern.get(&(0, our_info.to_string()))?;
+        let iset = self.st.interned(0, our_info)?;
         Some((iset, self.st.labels.get(&iset)?.clone()))
     }
 
     /// Use the dense-scratch trusted pass (default) or the engine's own.
     fn set_fast_pass(&mut self, on: bool) {
         self.st.fast_pass = on;
+    }
+
+    /// Record publications for take_log / retain(entries=True) (default on).
+    /// Turning it off drops the log recorded so far.
+    fn set_keep_log(&mut self, on: bool) {
+        self.st.keep_log = on;
+        if !on {
+            self.st.log = Vec::new();
+            self.st.log_cursor = 0;
+            self.st.added_infosets = Vec::new();
+        }
+    }
+
+    #[getter]
+    fn keep_log(&self) -> bool {
+        self.st.keep_log
     }
 
     /// Debug: per root group, (alternate, alpha, [(fen or "", chance, root value,

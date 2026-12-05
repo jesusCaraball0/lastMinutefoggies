@@ -639,3 +639,50 @@ Items 1–3 are the arena path. 4–7 matter once the tree no longer runs out of
 memory. Raw rows are in the session scratchpad and are not retained; rerun with
 the arena replays (`/api/games/<id>`) and the bench script pattern in
 `experiments/obscuro_perf/`.
+
+## Node memory — December 5, 2026 (after v2)
+
+The v2 per-move log showed that every move in two full local games against the
+baseline stopped at the 400,000-node tournament cap. The scheduling of expansions
+(item 2) does not bind while the cap does, so item 3 came first.
+
+`ObscuroTree.memory_report(engine)` estimates heap bytes by category: capacity plus
+16 B per allocation. Measured after 5 s searches at 400k nodes on Black's first
+four moves of a local v2 game:
+
+| Category | Before | After |
+| --- | ---: | ---: |
+| Publication log (every child's strings, only read by the audit replay) | 286–300 MB | 0 |
+| Leaf records (FEN, two SHA-256 states, repetition chain) | 200 MB | 8 MB |
+| Infoset strings (three copies, plus a list that was never drained) | 75–90 MB | 30–45 MB |
+| Tree nodes, engine nodes, pass scratch, regrets and the rest | about 250 MB | about 250 MB |
+| **Per node** | **2.0–2.2 KB** | **0.63–0.74 KB** |
+
+Changes, none of which alter the search:
+
+- **Optional log.** `set_keep_log(False)` stops the publication log and
+  `added_infosets`. The live search turns it off unless `OBSCURO_NATIVE_AUDIT=1`.
+  With the log off, `take_log` and `retain(entries=True)` raise an error instead
+  of returning partial data.
+- **Infoset strings stored once.** They live in one table with a 64-bit hash
+  index (collisions fall back to a string map). The interning map is keyed by
+  `(player, id)`.
+- **Leaves store no record.** A leaf's record is derived from its expanded
+  parent and its slot (`derive`). The expander derives it before expanding, and
+  the record is kept once the node is expanded. Carryover roots and `records_of`
+  derive it on demand. `test_threaded_search` now checks derived records against
+  the Python records.
+
+Peak RSS over the same four moves fell from 1.88 GB to 0.87 GB. With the cap
+raised to 1.5M on the Mac (W=3, unloaded), a 16-move run reached 0.9–1.1M nodes on
+most moves, against the paper's 1.07M. Peak RSS was 3.1 GB with beliefs up to
+360k states.
+
+Two costs remain, both outside memory:
+
+- **Large retained trees slow the solver.** Carried trees of 0.4–0.8M nodes cut
+  iterations to 23–106 per move, and one move with a 423k-node carryover
+  published nothing. This is item 4, cheaper passes.
+- **Remaining bytes per node.** `EqNode` is 168 B and is mostly unused fields.
+  The pass scratch keeps a 24 B copy of every node. Infoset strings are about
+  90 B each and could be stored as 32-byte digests.

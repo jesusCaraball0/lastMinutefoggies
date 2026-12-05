@@ -259,3 +259,33 @@ class TrustedSnapshotEquivalence(unittest.TestCase):
                 self.assertEqual([k for k, _ in a.action_cfvs_us], [k for k, _ in b.action_cfvs_us])
                 for (_, x), (_, y) in zip(a.action_cfvs_us, b.action_cfvs_us):
                     self.assertAlmostEqual(float(x), float(y), places=9)
+
+
+class ZeroReachRetentionFallback(unittest.TestCase):
+    def test_zero_reach_retained_group_falls_back_to_fresh_roots(self):
+        import hashlib
+        from fractions import Fraction as F
+        from unittest import mock
+        import analysis.obscuro_incremental_live as live
+        from analysis.obscuro_resolve import UndefinedBlueprintValue
+        from analysis.obscuro_state_belief import ExactStateBelief
+        from referee import FowBoard, observation, fow_moves
+
+        def evaluator(board, colour):
+            digest = hashlib.sha256((board.fen() + str(colour)).encode()).digest()
+            return F(digest[0] - 128, 256)
+        session = live.IncrementalChessSession(evaluator=evaluator, seed=3, max_nodes=100000)
+        board, belief = FowBoard(), ExactStateBelief.initial(True)
+        r = session.choose(belief, [m.uci() for m in fow_moves(board)], iterations=20)
+        board.push_uci(r.move)
+        belief = belief.advance(observation(board, True), own_action=r.move)
+        board.push_uci('e7e5')
+        belief = belief.advance(observation(board, True))
+
+        def undefined(*a, **k):
+            raise UndefinedBlueprintValue("Opponent root 'x' has zero counterfactual reach")
+        with mock.patch.object(live, 'partial_retained_root_groups', undefined):
+            r = session.choose(belief, [m.uci() for m in fow_moves(board)], iterations=20)
+        self.assertIn('zero counterfactual reach', session.retention_reset)
+        self.assertGreater(session.last_search_status['sampled_roots'], 0)
+        self.assertIn(r.move, [m.uci() for m in fow_moves(board)])

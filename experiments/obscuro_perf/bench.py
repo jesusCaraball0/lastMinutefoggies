@@ -28,6 +28,8 @@ def main():
     p.add_argument('--label', required=True)
     p.add_argument('--budget', type=float, default=5.0)
     p.add_argument('--plies', type=int, default=20)
+    p.add_argument('--carry', action='store_true',
+                   help='keep the blueprint even when the recorded move differs (exercises the zero-reach fallback)')
     p.add_argument('--workers', type=int, default=3)
     p.add_argument('--game', default=str(Path(__file__).parent / 'data/game3.json'))
     p.add_argument('--out', default=str(Path(__file__).parent / 'results'))
@@ -60,7 +62,8 @@ def main():
                     engine_move=r.move, game_move=nxt['move'], mode=r.mode))
                 print(json.dumps(rows[-1]), flush=True)
                 move = nxt['move']
-                if r.move != move:
+                rows[-1]['retention_reset'] = s.get('retention_reset')
+                if r.move != move and not a.carry:
                     # The engine's tree has no positive-reach continuation for a
                     # move it did not choose; carryover would be undefined. Reset
                     # the blueprint so throughput is still measured on this trajectory.

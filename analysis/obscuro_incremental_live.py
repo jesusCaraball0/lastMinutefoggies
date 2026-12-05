@@ -14,6 +14,7 @@ import random
 import os
 import time
 
+from analysis.obscuro_resolve import UndefinedBlueprintValue
 from analysis.obscuro_chess_game import ChessHistory, _infoset, _validate_history, ResourceLimit
 from analysis.obscuro_commit import RecordedStep, commit_recorded
 from analysis.obscuro_growing import NativeGrowingSearch, ChessExpander
@@ -68,24 +69,46 @@ class IncrementalChessSession:
             initial_value = Fraction(self.evaluator(FowBoard(), belief.perspective))
         nodes, evidence, policies, boundary, records = {}, {}, {}, {}, {}
         groups, current = [], []
-        if old is not None:
-            source = old.snapshot
-            old_evidence = source.evidence_map()
-            current = [h for h, n in source.forest.indexed_nodes.items()
-                       if old_evidence[h][0] == belief.current_private
-                       and (n.role == 'us' or old.boundary_map().get(h) == 0)]
-            if current:
-                active = source.forest.descendants(source.forest.knowledge_set(current, self.k))
-                children = {e.child for h in active for e in source.forest.indexed_nodes[h].edges}
-                frontier = tuple(sorted(active-children))
-                groups.extend(partial_retained_root_groups(old, frontier))
-                nodes = {h: source.forest.indexed_nodes[h] for h in active}
-                evidence = {h: old_evidence[h] for h in active}
-                boundary = {h: p for h, p in old.boundary_actors if h in active}
-                needed = {(0 if n.role == 'us' else 1, n.infosets[0 if n.role == 'us' else 1])
-                          for n in nodes.values() if n.role in ('us', 'opponent')}
-                policies = {key: value for key, value in source.policy_map().items() if key in needed}
-                records = {h: self.records[h] for h in active}
+        self.retention_reset = None
+        try:
+            if old is not None:
+                nodes, evidence, policies, boundary, records, groups, current = self._retain(old, belief)
+        except UndefinedBlueprintValue as error:
+            # The opponent reached an infoset our previous profile gave zero
+            # counterfactual reach, so its C.3 conditional value is undefined.
+            # Rather than forfeit, discard the stale retained tree for this
+            # turn and build the subgame from freshly sampled singleton roots
+            # (C.1), whose alternates use the previous search expectation.
+            self.retention_reset = str(error)
+            nodes, evidence, policies, boundary, records = {}, {}, {}, {}, {}
+            groups, current = [], []
+        return self._sample_roots(belief, rng, old, initial_value, nodes, evidence, policies,
+                                  boundary, records, groups, current)
+
+    def _retain(self, old, belief):
+        nodes, evidence, policies, boundary, records = {}, {}, {}, {}, {}
+        groups, current = [], []
+        source = old.snapshot
+        old_evidence = source.evidence_map()
+        current = [h for h, n in source.forest.indexed_nodes.items()
+                   if old_evidence[h][0] == belief.current_private
+                   and (n.role == 'us' or old.boundary_map().get(h) == 0)]
+        if current:
+            active = source.forest.descendants(source.forest.knowledge_set(current, self.k))
+            children = {e.child for h in active for e in source.forest.indexed_nodes[h].edges}
+            frontier = tuple(sorted(active-children))
+            groups.extend(partial_retained_root_groups(old, frontier))
+            nodes = {h: source.forest.indexed_nodes[h] for h in active}
+            evidence = {h: old_evidence[h] for h in active}
+            boundary = {h: p for h, p in old.boundary_actors if h in active}
+            needed = {(0 if n.role == 'us' else 1, n.infosets[0 if n.role == 'us' else 1])
+                      for n in nodes.values() if n.role in ('us', 'opponent')}
+            policies = {key: value for key, value in source.policy_map().items() if key in needed}
+            records = {h: self.records[h] for h in active}
+        return nodes, evidence, policies, boundary, records, groups, current
+
+    def _sample_roots(self, belief, rng, old, initial_value, nodes, evidence, policies,
+                      boundary, records, groups, current):
         # P is the exact set of possible COURSE STATES. Several historical paths
         # can reach one state; newly sampled perfect-information roots need one
         # representative. Retained histories are never deduplicated or capped.
@@ -277,6 +300,7 @@ class IncrementalChessSession:
             setup_seconds=setup_seconds, loop_seconds_including_setup=loop_seconds,
             post_search_seconds=(time.monotonic_ns()-started)/10**9-loop_seconds,
             retained_nodes=len(retained), retained_acting_infosets=len(retained_infosets),
+            retention_reset=self.retention_reset,
             initial_frontier_roots=len(native.frontier), initial_current_roots=len(current),
             acting_infosets=len(acting_infosets), max_frontier_depth=max(depths, default=0),
             mean_leaf_frontier_depth=sum(depths)/len(depths) if depths else 0,

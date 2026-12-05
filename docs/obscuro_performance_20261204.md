@@ -299,3 +299,15 @@ size, which is the next target.
 
 Strict mode (`OBSCURO_STRICT_AUDIT=1`, and all tests by default) keeps the
 exact path.
+
+**Fix 12 (robustness: zero-reach crash).** When the opponent reaches an
+infoset that the previous profile gave zero counterfactual reach, its C.3
+conditional value is undefined and `partial_retained_root_groups` raised
+`UndefinedBlueprintValue`, which forfeited the game. `_prepare` now catches
+it, discards the stale retained tree for that turn, and builds the subgame
+from freshly sampled C.1 singleton roots (alternates from the previous search
+expectation). The reason is reported as `retention_reset` in the search
+status. `bench.py --carry` keeps the blueprint even when the recorded move
+differs from the engine's: on game3 the fallback fired at ply 10 and all ten
+decisions completed (mean 16,979 nodes). A unit test forces the error and
+checks the fallback.

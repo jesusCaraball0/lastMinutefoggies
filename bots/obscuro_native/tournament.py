@@ -30,6 +30,8 @@ os.environ.setdefault('OBSCURO_BELIEF_SAMPLE', '1')
 # Bound the native SF14 evaluators' per-position caches (unbounded by default,
 # they grow by tens of MB per move over a long game).
 os.environ.setdefault('OBSCURO_SF_CACHE_ENTRIES', '20000')
+# Expansions queued per solver pass (Rust default 64 leaves the expanders idle).
+os.environ.setdefault('OBSCURO_MAX_INFLIGHT', '256')
 
 import argparse
 from dataclasses import asdict
@@ -79,6 +81,24 @@ def current_rss_bytes():
         return int(out.stdout.strip() or 0) * 1024
 
 
+def summary_line(ply, clock, how, wall, info, queued):
+    """One compact stderr line per move, readable in the arena's private log."""
+    status = info.get('search_status') or {}
+    workers = status.get('worker_status') or {}
+    result = info.get('result') or {}
+    def f(value, digits=2):
+        return '-' if value is None else (('%.' + str(digits) + 'f') % value)
+    print('[obscuro] ply=%d clock=%s how=%s wall=%s budget=%s belief_s=%s states=%s nodes=%s '
+          'exp=%s passes=%s maxd=%s meand=%s roots=%s rss_mb=%s queued=%d%s' % (
+              ply, f(clock, 1), how, f(wall), f(info.get('budget')), f(info.get('belief_seconds')),
+              info.get('states', '-'), result.get('model_nodes', '-'), workers.get('evaluations', '-'),
+              result.get('iterations', '-'), status.get('max_frontier_depth', '-'),
+              f(status.get('mean_leaf_frontier_depth'), 1), status.get('sampled_roots', '-'),
+              f(info.get('rss_mb'), 0), queued,
+              (' error=' + info['error'][:160]) if info.get('error') else ''),
+          file=sys.stderr, flush=True)
+
+
 def trim_evaluator_caches(evaluator, limit):
     for ev in [evaluator] + [entry[0] for entry in getattr(evaluator, '_peers', ())]:
         cache = getattr(ev, '_children', None)
@@ -116,6 +136,8 @@ def main(argv=None):
                    help='below this clock, play the fallback move without searching')
     p.add_argument('--margin-seconds', type=float, default=0.35)
     p.add_argument('--max-failures', type=int, default=3)
+    p.add_argument('--belief-seconds-max', type=float, default=12.0,
+                   help='time allowance for one move\'s belief steps (sampled-belief recovery)')
     p.add_argument('--rss-soft-gb', type=float, default=2.6,
                    help='above this, drop the carried tree and caches before searching')
     p.add_argument('--rss-hard-gb', type=float, default=3.2,
@@ -157,6 +179,7 @@ def main(argv=None):
         from analysis.obscuro_state_belief import NativeStateBelief
         from analysis.obscuro_chess_eval import ChessEvaluator
         from analysis.obscuro_incremental_live import IncrementalChessSession
+        from analysis.obscuro_chess_game import ResourceLimit
         max_states = int(args.belief_memory_gb * 2**30 / NATIVE_BELIEF_BYTES_PER_STATE)
         belief = NativeStateBelief.initial(side, max_states=max_states)
         evaluator = ChessEvaluator(args.stockfish, network=args.network)
@@ -222,10 +245,25 @@ def main(argv=None):
                     if rss > args.rss_hard_gb * 2**30:
                         raise SkipSearch('resident memory %.0f MiB over the hard limit' % (rss / 2**20))
                     belief_started = time.monotonic()
-                    while queued:
-                        view, own_action = queued[0]
-                        belief = belief.advance(view, own_action=own_action)
-                        queued.pop(0)
+                    # A sampled belief's recovery can explode; cap it so it costs
+                    # the search for the game, not the game on time.
+                    type(belief).deadline = belief_started + max(
+                        3.0, min(args.belief_seconds_max, (remaining - args.emergency_seconds) / 4))
+                    try:
+                        while queued:
+                            view, own_action = queued[0]
+                            belief = belief.advance(view, own_action=own_action)
+                            queued.pop(0)
+                    except ResourceLimit as limit:
+                        if getattr(belief, 'anchor', None) is None:
+                            raise
+                        # Sampled belief whose exact recovery ran out of time:
+                        # re-derive a smaller sample from the anchor instead.
+                        type(belief).deadline = time.monotonic() + args.belief_seconds_max / 2
+                        info.update(belief_recovery=repr(limit))
+                        belief = belief.resample(queued, seed=ply)
+                        queued.clear()
+                        info.update(belief_recovery_seconds=time.monotonic() - belief_started)
                     belief_seconds = time.monotonic() - belief_started
                     available = remaining - (time.monotonic() - started) - args.margin_seconds
                     share = available / 20 + 0.8 * increment
@@ -295,6 +333,7 @@ def main(argv=None):
                    peak_rss_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == 'darwin' else 2**10),
                    **info)
             send('move ' + last_move)
+            summary_line(ply, remaining, how, time.monotonic() - started, info, len(queued))
     finally:
         for close in (getattr(session, 'close_native', None), getattr(evaluator, 'close', None)):
             try:

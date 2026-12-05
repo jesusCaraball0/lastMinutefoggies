@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import os
+import time
 import chess
 from referee import fow_moves, observation, outcome, position_key
 from analysis.obscuro_chess_game import (ExactBelief, ChessHistory, ResourceLimit,
@@ -395,6 +396,15 @@ class NativeStateBelief:
     # overflow and the transitions since (set on beliefs derived from it).
     anchor = None
     trail = ()
+    # Optional time.monotonic() deadline for one advance (None: unbounded, the
+    # research default). The tournament driver sets it so a runaway recovery
+    # becomes a ResourceLimit instead of a lost clock.
+    deadline = None
+
+    @classmethod
+    def _check_deadline(cls):
+        if cls.deadline is not None and time.monotonic() > cls.deadline:
+            raise ResourceLimit('Belief step exceeded its time allowance')
 
     def _step(self, view, own_action, rng):
         """One transition; on the memory cap, advance a uniform random subset
@@ -430,6 +440,7 @@ class NativeStateBelief:
             part = pending.pop()
             current = native.subsample(part)
             for view, action in trail:
+                NativeStateBelief._check_deadline()
                 current = current.advance(view, action)
                 if current in ('limit', 'empty'):
                     break
@@ -442,6 +453,41 @@ class NativeStateBelief:
         if not survivors:
             return 'empty'
         return survivors[0].merge(survivors[1:])
+
+    def resample(self, steps, *, keep=20000, attempts=8, seed=0):
+        """Cheap recovery for a sampled belief whose exact recovery ran out of
+        time: re-derive from the anchor through the trail plus ``steps``
+        ((view, own_action) pairs not yet applied to self), subsampling to at
+        most ``keep`` parents before every step. Still a subset of the exact
+        support, never invented states. Raises InconsistentObservation if every
+        attempt empties."""
+        import random as _random
+        if self.anchor is None:
+            raise ResourceLimit('No anchor: belief is exact, nothing to resample')
+        trail = tuple(self.trail) + tuple((_view(v), a) for v, a in steps)
+        private = self.current_private
+        for v, a in steps:
+            if a is not None:
+                private = private.act(a)
+            private = private.observe(_view(v))
+        for attempt in range(attempts):
+            rng = _random.Random(seed * 7919 + attempt)
+            current = self.anchor
+            for v, a in trail:
+                NativeStateBelief._check_deadline()
+                if current.size > keep:
+                    current = NativeStateBelief(self.perspective, current._native.subsample(
+                        sorted(rng.sample(range(current.size), keep))), None, self.max_states, SAMPLED_PROVENANCE)
+                native, _ = current._step(v, a, rng)
+                if native == 'empty':
+                    current = None
+                    break
+                current = NativeStateBelief(self.perspective, native, None, self.max_states, SAMPLED_PROVENANCE)
+            if current is not None:
+                out = NativeStateBelief(self.perspective, current._native, private, self.max_states, SAMPLED_PROVENANCE)
+                out.anchor, out.trail = self.anchor, trail
+                return out
+        raise InconsistentObservation('No feasible state after resampling from the anchor')
 
     def advance(self, view, *, own_action=None, ongoing=True):
         import random as _random
@@ -465,6 +511,7 @@ class NativeStateBelief:
                     rng = _random.Random(attempt * 7919 + len(trail))
                     current = anchor
                     for v, a in trail:
+                        NativeStateBelief._check_deadline()
                         current, _ = current._step(v, a, rng)
                         if current == 'empty':
                             break

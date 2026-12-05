@@ -325,3 +325,13 @@ native belief matters on large beliefs and in the belief update between
 moves, which `choose` does not include. The arena now defaults to the native
 backend with an explicit 1M-state cap when `--max-states` is not given.
 
+
+**Belief memory budget.** The paper keeps the full set P of possible
+positions uncapped (Section 3; usually at most about 10^6) and excludes
+enumeration time from the 5 s move budget (footnote 20). The native belief
+needs an explicit cap, so the arena now derives it from a memory budget:
+`--belief-memory-gb` (default 3.5, leaving room under a 4 GB engine limit),
+converted at 1,150 bytes per state, measured as RSS on game3 replays
+(331,948 states: 1,087 B/state; 2,176,586 states: 1,135 B/state). The default
+cap is 3,267,909 states. An explicit `--max-states` or `belief_cap` still
+overrides it.

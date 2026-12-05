@@ -25,6 +25,9 @@ from starters.shared.moves import OBSERVATION_CHARACTERS, ObservationTracker, ca
 import chess
 
 
+NATIVE_BELIEF_BYTES_PER_STATE = 1150
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--stockfish', type=Path, required=True)
@@ -39,6 +42,8 @@ def main(argv=None):
     p.add_argument('--max-histories', type=int, default=10000)
     p.add_argument('--max-states', type=int, default=None,
                    help='optional fail-fast state limit; default is uncapped exact enumeration')
+    p.add_argument('--belief-memory-gb', type=float, default=3.5,
+                   help='native belief memory budget when --max-states is unset (about 1,150 bytes/state measured)')
     p.add_argument('--belief-backend', choices=('native', 'python'), default='native',
                    help='exact course-state belief: Rust (default) or the Python reference; identical support')
     p.add_argument('--max-nodes', type=int, default=250000)
@@ -52,7 +57,11 @@ def main(argv=None):
     side = color == 'w'
     state_belief = NativeStateBelief if args.belief_backend == 'native' else ExactStateBelief
     # The native belief needs an explicit cap; uncapped Python enumeration keeps None.
-    max_states = args.max_states if args.max_states is not None or args.belief_backend == 'python' else 1000000
+    # Measured on game3 replays: the Rust belief holds about 1,150 bytes per
+    # state (RSS). The paper keeps the full set P uncapped; this only turns the
+    # memory budget into an explicit state cap for the native backend.
+    max_states = (args.max_states if args.max_states is not None or args.belief_backend == 'python'
+                  else int(args.belief_memory_gb * 2**30 / NATIVE_BELIEF_BYTES_PER_STATE))
     belief = (state_belief.initial(side, max_states=max_states)
               if args.search_mode == 'incremental' else
               ExactBelief.initial(side, max_histories=args.max_histories))
@@ -69,7 +78,7 @@ def main(argv=None):
             print(json.dumps(dict(kind='identity', profile='obscuro-'+args.search_mode+'-dev', search_mode=args.search_mode, workers=args.workers if args.search_mode == "incremental" else 1,
                 evaluator=evaluator.identity(), horizon=args.horizon, seed=args.seed,
                 max_nodes=args.max_nodes, max_histories=args.max_histories, max_states=max_states,
-                belief_backend=args.belief_backend,
+                belief_backend=args.belief_backend, belief_memory_gb=args.belief_memory_gb,
                 search_seconds=args.search_seconds, iterations=args.iterations)), file=log, flush=True)
             print('ready', flush=True)
             pending, initial, ply, last_move = [], True, 0, None

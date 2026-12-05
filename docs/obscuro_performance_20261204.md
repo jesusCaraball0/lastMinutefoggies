@@ -118,3 +118,35 @@ The first two cases use seeds 50/100 White and 51/101 Black, with max-plies 40.
 Instrumentation-only changes were checked with the two existing focused live
 session tests; both passed. No Rust source changed and no rebuild or broad
 regression rerun was needed for this measurement.
+
+## Optimization log — December 5, 2026 (branch `claude/project-thread-79nzlm`)
+
+Benchmark: `experiments/obscuro_perf/bench.py`. It replays the game3 transcript
+above (White seed54 vs uniform-random seed104, 20 plies, 10 White decisions)
+with the paper configuration: 5-second search, 256-root target, 1 solver + 2
+expanders, strict SF14 depth-1 MultiPV, uncapped exact belief. The recorded
+game move is always played, so every version searches the same positions; when
+the engine's own choice differs, the carried blueprint is reset (carryover is
+undefined for an unchosen move). Host: Linux cloud container, 4 vCPUs,
+Python 3.13, SF14 built from the same source with the pinned network (x86-64-avx2).
+Absolute numbers differ from the macOS report; compare rows with each other.
+Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
+
+"256" columns are the decisions whose belief had at least 256 states.
+
+| Step | Nodes (all) | Nodes (256) | Solver iters (all) | Iters (256) | Expansions (256) | Max depth (256) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (local working copy snapshot) | 1,369 | 1,249 | 205 | 62 | 22.8 | 2.2 |
+| Fix 1: float hot path, exact receipt only at commit | 2,851 | 2,682 | 2,570 | 967 | 58.6 | 2.4 |
+
+**Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
+whole continuation and validated a full `Fraction` policy on every solver
+iteration and every expansion selection. Now the solver pass, root blend,
+`_mark_seen`, `_conditional` and selection use float state read from the native
+engine (cached until the next pass or publication). Each iteration records only
+the root infoset's support set and elapsed time, which is all C.8 stability needs.
+At commit, one exact snapshot and one validated controller step are built from
+the final native state, and `commit_recorded` applies the same purification
+rules as `commit_last` (top action, stable actions after half budget, at most 3
+under Maxmargin, mass to top, exact rational sampling). Algorithm unchanged;
+88 focused tests pass.

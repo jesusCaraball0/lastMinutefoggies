@@ -246,6 +246,10 @@ class NativeGrowingSearch:
             for i, action in enumerate(labels):
                 self.engine.seed_regret(self.infosets[key], i, float(policy[action]))
         self.new = set(self.active)
+        self._fpolicy = None  # float current policy cache, invalidated by passes/publication
+        self._fvalue = {h: float(n.value_us) for h, n in self.nodes.items()
+                        if n.role in ('leaf', 'terminal')}
+        self._froot = None
         self._stats = {}
         self._root_stats = None if plain else _ExpansionStats(tuple(g.infoset for g in self.groups))
         self._cache = None
@@ -301,9 +305,37 @@ class NativeGrowingSearch:
         self.node_ids[history] = native_id
         return native_id
 
+    def _root_floats(self):
+        # Float copies of root chance/alternates/alpha, refreshed if a caller
+        # replaces groups or alpha (tests do) — keyed on object identity.
+        key = (id(self.groups), id(self.alpha))
+        if self._froot is None or self._froot[0] != key:
+            self._froot = (key, [[(h, float(p)) for h, p in g.chance] for g in self.groups],
+                           [float(g.alternate_us) for g in self.groups],
+                           [float(self.alpha[g.infoset]) for g in self.groups])
+        return self._froot
+
+    _fchance = property(lambda self: self._root_floats()[1])
+    _falternate = property(lambda self: self._root_floats()[2])
+    _falpha = property(lambda self: self._root_floats()[3])
+
+    def current_policy_float(self):
+        """Float current behavioral policy {key: {action: p}}; cached until the
+        next solver pass or publication. The exact rational receipt is only
+        built by current_policy() at audit/commit boundaries."""
+        if self._fpolicy is None:
+            strategy = self.engine.current_strategy
+            self._fpolicy = {key: dict(zip(labels, strategy(self.infosets[key], list(range(len(labels))))))
+                             for key, labels in self.actions.items()}
+        return self._fpolicy
+
     def current_policy(self):
-        return {key: _simplex(labels, self.engine.current_strategy(self.infosets[key], list(range(len(labels)))))
-                for key, labels in self.actions.items()}
+        return {key: _simplex(self.actions[key], tuple(p[a] for a in self.actions[key]))
+                for key, p in self.current_policy_float().items()}
+
+    def policy_at(self, key):
+        labels = self.actions[key]
+        return _simplex(labels, self.engine.current_strategy(self.infosets[key], list(range(len(labels)))))
 
     def root_policies(self):
         if self.plain:
@@ -317,6 +349,20 @@ class NativeGrowingSearch:
         pmax = max(enters.values())
         return tuple(pmax*self.alpha[g.infoset]*enters[g.infoset]+(1-pmax)*maximum[g.infoset]
                      for g in self.groups)
+
+    def root_weights_float(self):
+        """Figure 10 line 12 blend in floats (same formula as root_weights)."""
+        if self.plain:
+            return [float(w) for w in self._plain_weights]
+        if 'root_policies' in self.__dict__:  # instance override (diagnostics/tests)
+            return [float(w) for w in self.root_weights()]
+        enters = [rm.policy_float()[1] for rm in (self._resolve[g.infoset] for g in self.groups)]
+        maximum = self._maxmargin.policy_float()
+        pmax = max(enters)
+        return [pmax*a*e+(1-pmax)*m for a, e, m in zip(self._falpha, enters, maximum)]
+
+    def root_pmax_float(self):
+        return None if self.plain else max(self._resolve[g.infoset].policy_float()[1] for g in self.groups)
 
     def _mark_seen(self, player, weights, policy):
         def visit(h):
@@ -338,25 +384,31 @@ class NativeGrowingSearch:
             # Native plain weights ALREADY are root chance, so do not square.
             starts = list(zip((h for h, _ in self.base.root_weights), weights))
         else:
-            starts = [(h, p*w) for g, w in zip(self.groups, weights) for h, p in g.chance]
+            starts = [(h, p*w) for chance, w in zip(self._fchance, weights) for h, p in chance]
         for h, weight in starts:
             if weight > 0:
                 visit(h)
 
-    def step(self):
-        weights = self.root_weights()
+    def step(self, receipt=True):
+        """One Figure 10 solver iteration. With receipt=False, only the float
+        state is updated (live hot path); exact receipts are built on demand."""
+        weights = self.root_weights_float()
         for player in (0, 1):
-            current = self.current_policy()
-            pass_weights = weights if player == 0 or self.plain else [1]*len(self.roots)
+            current = self.current_policy_float()
+            pass_weights = weights if player == 0 or self.plain else [1.0]*len(self.roots)
             self._mark_seen(player, pass_weights, current)
-            values = self.engine.equilibrium_pass_frozen(list(self.roots), True, player == 0, list(map(float, pass_weights)))
+            values = self.engine.equilibrium_pass_frozen(list(self.roots), True, player == 0, pass_weights)
+            self._fpolicy = None
         if not self.plain:
-            margins = [value+float(g.alternate_us) for value, g in zip(values, self.groups)]
+            margins = [value+alt for value, alt in zip(values, self._falternate)]
             self._maxmargin.update(margins)
             for g, margin in zip(self.groups, margins):
                 self._resolve[g.infoset].update((0.0, margin))
         self.iteration += 1
         self._cache = None
+        self.last_values = values
+        if not receipt:
+            return None
         enters, maximum = self.root_policies()
         policy = {key: MappingProxyType(dict(v)) for key, v in self.current_policy().items()}
         group_values = tuple(-Fraction(str(v)) for v in values)
@@ -367,13 +419,14 @@ class NativeGrowingSearch:
     def _conditional(self):
         if self._cache is not None:
             return self._cache
-        policy, values = self.current_policy(), {}
+        policy, values = self.current_policy_float(), {}
+        fvalue = self._fvalue
         def backward(h):
             n = self.nodes[h]
             if n.role in ('leaf', 'terminal'):
-                v = rational(n.value_us)
+                v = fvalue[h]
             elif n.role == 'chance':
-                v = sum(e.probability*backward(e.child) for e in n.edges)
+                v = sum(float(e.probability)*backward(e.child) for e in n.edges)
             else:
                 p = 0 if n.role == 'us' else 1
                 sigma = policy[(p, n.infosets[p])]
@@ -391,8 +444,8 @@ class NativeGrowingSearch:
                 if actor == player:
                     key = (player, n.infosets[player])
                     if key in self.actions:
-                        normals[key] = normals.get(key, Fraction(0))+weight
-                        row = sums.setdefault(key, {a: Fraction(0) for a in self.actions[key]})
+                        normals[key] = normals.get(key, 0.0)+weight
+                        row = sums.setdefault(key, {a: 0.0 for a in self.actions[key]})
                         for action in row:
                             v = values[h] if n.role == 'leaf' else values[next(e.child for e in n.edges if e.action == action)]
                             row[action] += weight*v
@@ -400,19 +453,19 @@ class NativeGrowingSearch:
                     return
                 if n.role == 'chance':
                     for e in n.edges:
-                        forward(e.child, weight*e.probability)
+                        forward(e.child, weight*float(e.probability))
                 else:
                     actor = 0 if n.role == 'us' else 1
                     sigma = policy[(actor, n.infosets[actor])]
                     for e in n.edges:
                         forward(e.child, weight if actor == player else weight*sigma[e.action])
-            root_weights = self.root_weights() if player == 0 or self.plain else [Fraction(1)]*len(self.groups)
+            root_weights = self.root_weights_float() if player == 0 or self.plain else [1.0]*len(self.groups)
             if self.plain:
                 starts = zip((h for h, _ in self.base.root_weights), root_weights)
             else:
-                starts = ((h, p*w) for g, w in zip(self.groups, root_weights) for h, p in g.chance)
+                starts = ((h, p*w) for chance, w in zip(self._fchance, root_weights) for h, p in chance)
             for h, weight in starts:
-                forward(h, rational(weight))
+                forward(h, weight)
             for key, row in sums.items():
                 sign = 1 if player == 0 else -1
                 # No conditional utility exists at zero CF reach. Such an info
@@ -431,13 +484,14 @@ class NativeGrowingSearch:
         if self.plain:
             history = _sample(self.frontier, self._plain_weights, rng)
         else:
-            weights = dict(zip((g.infoset for g in self.groups), self.root_weights()))
-            root_values = {g.infoset: -sum(p*values[h] for h, p in g.chance)+g.alternate_us for g in self.groups}
+            weights = dict(zip((g.infoset for g in self.groups), self.root_weights_float()))
+            root_values = {g.infoset: -sum(p*values[h] for h, p in chance)+alt
+                           for g, chance, alt in zip(self.groups, self._fchance, self._falternate)}
             chosen = (self._root_stats.choose(root_values, weights, rng, True) if player == 1
                       else _sample(tuple(weights), list(weights.values()), rng))
             group = next(g for g in self.groups if g.infoset == chosen)
             history = _sample(tuple(h for h, _ in group.chance), [p for _, p in group.chance], rng)
-        policy = self.current_policy()
+        policy = self.current_policy_float()
         while True:
             n = self.nodes[history]
             if n.role == 'terminal' or history in self.new:
@@ -549,6 +603,7 @@ class NativeGrowingSearch:
         self.engine.promote_node(self.node_ids[history], actor == 0, infoset,
                                  list(range(len(labels))), native_children)
         self.actions[key] = labels
+        self._fpolicy = None
         if is_new:
             sign = 1 if actor == 0 else -1
             best = min(children, key=lambda c: (-sign*rational(c.node.value_us), c.action)).action
@@ -557,6 +612,7 @@ class NativeGrowingSearch:
         for child, native_id in zip(children, native_children):
             n = child.node
             self.nodes[n.history], self.evidence[n.history] = n, child.evidence
+            self._fvalue[n.history] = float(n.value_us)
             self.node_ids[n.history] = native_id
             self._parents[n.history] = history
             self.active.add(n.history)
@@ -566,7 +622,8 @@ class NativeGrowingSearch:
         self.nodes[history] = replace(parent, role='us' if actor == 0 else 'opponent',
             edges=tuple(Edge(c.action, c.node.history) for c in children), value_us=None)
         del self.boundary_actors[history]
-        self.policies[key] = self.current_policy()[key]
+        self._fvalue.pop(history, None)
+        self.policies[key] = self.policy_at(key)
         accept = getattr(self.expander, 'accept', None)
         if callable(accept):
             accept(expansion)

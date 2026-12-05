@@ -14,7 +14,7 @@ import random
 import time
 
 from analysis.obscuro_chess_game import ChessHistory, _infoset, _validate_history, ResourceLimit
-from analysis.obscuro_commit import TimedStep, commit_last
+from analysis.obscuro_commit import RecordedStep, commit_recorded
 from analysis.obscuro_growing import NativeGrowingSearch, ChessExpander
 from analysis.obscuro_growing_commit import GrowingGadgetSearch
 from analysis.obscuro_kluss import HistoryForest, HistoryNode
@@ -169,24 +169,18 @@ class IncrementalChessSession:
             pool = GrowingWorkers(native, factory, belief.perspective,
                 deadline=started/10**9+float(budget_seconds), budget_seconds=budget_seconds,
                 max_iterations=max(iterations*100, 1000))
-        receipt = None
         joined = False
+        root_key = (0, info)
 
         def solve_once():
-            nonlocal controller, revision, receipt
+            # Hot path: float solver state only. The exact audited receipt is
+            # built once, from the final native state, at commit time.
             with pool.lock if pool is not None else nullcontext():
-                receipt = native.step()
+                native.step(receipt=False)
                 if shared is not None:
-                    if revision != native.revision:
-                        captured = native.snapshot()
-                        if controller is None:
-                            controller = GrowingGadgetSearch(SharedContinuation(captured.snapshot, groups), captured.boundary_actors)
-                        else:
-                            controller.rebind(captured)
-                        revision = native.revision
-                    step = controller.step(receipt.resolve_enter, receipt.maxmargin_policy,
-                                           current_policy=receipt.policy)
-                    timed.append(TimedStep(step, Fraction(time.monotonic_ns()-started, 10**9)))
+                    root = native.current_policy_float()[root_key]
+                    timed.append(RecordedStep(Fraction(time.monotonic_ns()-started, 10**9),
+                                              frozenset(a for a, p in root.items() if p > 0)))
             if pool is not None:
                 pool.notify_solver()
 
@@ -216,8 +210,12 @@ class IncrementalChessSession:
             resource_limited = bool(worker_status['node_limit'])
         loop_seconds = (time.monotonic_ns()-started)/10**9
         final = native.snapshot()
+        if shared is not None:
+            enters, maximum = native.root_policies()
+            controller = GrowingGadgetSearch(SharedContinuation(final.snapshot, groups), final.boundary_actors)
+            controller.step(enters, maximum, current_policy=native.current_policy())
         if shared is None:
-            current_policy = receipt.policy[(0, info)]
+            current_policy = native.policy_at(root_key)
             move = min(current_policy, key=lambda a: (-current_policy[a], a))
             if move not in legal_actions:
                 raise ValueError('Initial native proposal is not executable')
@@ -238,7 +236,7 @@ class IncrementalChessSession:
                 PrefixReach(prefix, provenance='explicit initial finite-game uniform uncertainty prior'))
         else:
             budget = timed[-1].elapsed_seconds if budget_seconds is None else Fraction(str(budget_seconds))
-            trace = commit_last(controller, controller.continuation, info, timed,
+            trace = commit_recorded(controller, controller.continuation, info, timed,
                 budget_seconds=budget, legal_actions=legal_actions, seed=seed,
                 current_histories=current, allow_final_overrun=True, max_final_overrun_passes=2 if pool is not None else 1)
             move, mode = trace.committed, trace.mode

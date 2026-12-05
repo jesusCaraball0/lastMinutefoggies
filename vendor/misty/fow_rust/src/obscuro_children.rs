@@ -472,56 +472,78 @@ fn uci(from: u8, to: u8, promo: u8) -> String {
 ///  obs_white, obs_black, king_capturable, halfmove, has_moves).
 /// `king_capturable` is referee.outcome's first test (the mover's king is
 /// missing or attacked); repetition and the 50-move rule stay with the caller.
+/// One child of a FoW position, as `obscuro_children` returns it.
+pub(crate) struct ChildInfo {
+    pub uci: String,
+    pub fen: String,
+    pub placement: String,
+    pub turn: bool,
+    pub rights: u64,
+    pub key_ep: Option<u8>,
+    pub obs_white: String,
+    pub obs_black: String,
+    pub king_capturable: bool,
+    pub halfmove: u32,
+    pub has_moves: bool,
+}
+
+/// All children of `fen`, sorted by UCI (same fields as `obscuro_children`).
+pub(crate) fn children_of(fen: &str) -> Result<Vec<ChildInfo>, String> {
+    let parent = parse_fen(fen).map_err(|_| format!("bad FEN: {fen}"))?;
+    let mut out: Vec<ChildInfo> = parent
+        .pseudo_moves()
+        .into_iter()
+        .map(|m| {
+            let b = parent.push(m);
+            let placement = b.placement();
+            let key_ep = if b.ep_capturers() != 0 { b.ep } else { None };
+            let ep = match b.ep {
+                Some(e) => uci(e, e, 0)[..2].to_string(),
+                None => "-".into(),
+            };
+            let fen = format!(
+                "{} {} {} {} {} {}",
+                placement,
+                if b.turn { 'w' } else { 'b' },
+                b.castling_xfen(),
+                ep,
+                b.halfmove,
+                b.fullmove
+            );
+            let mover = !b.turn;
+            let king_capturable = match b.king(mover) {
+                None => true,
+                Some(k) => b.attacked_by(b.turn, k),
+            };
+            ChildInfo {
+                uci: uci(m.0, m.1, m.2),
+                fen,
+                placement,
+                turn: b.turn,
+                rights: b.rights,
+                key_ep,
+                obs_white: b.observation(true),
+                obs_black: b.observation(false),
+                king_capturable,
+                halfmove: b.halfmove,
+                has_moves: !b.pseudo_moves().is_empty(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.uci.cmp(&b.uci));
+    Ok(out)
+}
+
 #[pyfunction]
 #[allow(clippy::type_complexity)]
 pub fn obscuro_children(
     py: Python<'_>,
     fen: &str,
 ) -> PyResult<Vec<(String, String, String, bool, u64, Option<u8>, String, String, bool, u32, bool)>> {
-    let parent = parse_fen(fen)?;
-    Ok(py.detach(|| {
-        let mut out: Vec<_> = parent
-            .pseudo_moves()
-            .into_iter()
-            .map(|m| {
-                let b = parent.push(m);
-                let placement = b.placement();
-                let key_ep = if b.ep_capturers() != 0 { b.ep } else { None };
-                let ep = match b.ep {
-                    Some(e) => uci(e, e, 0)[..2].to_string(),
-                    None => "-".into(),
-                };
-                let child_fen = format!(
-                    "{} {} {} {} {} {}",
-                    placement,
-                    if b.turn { 'w' } else { 'b' },
-                    b.castling_xfen(),
-                    ep,
-                    b.halfmove,
-                    b.fullmove
-                );
-                let mover = !b.turn;
-                let king_capturable = match b.king(mover) {
-                    None => true,
-                    Some(k) => b.attacked_by(b.turn, k),
-                };
-                let has_moves = !b.pseudo_moves().is_empty();
-                (
-                    uci(m.0, m.1, m.2),
-                    child_fen,
-                    placement,
-                    b.turn,
-                    b.rights,
-                    key_ep,
-                    b.observation(true),
-                    b.observation(false),
-                    king_capturable,
-                    b.halfmove,
-                    has_moves,
-                )
-            })
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
-    }))
+    let out = py.detach(|| children_of(fen)).map_err(PyValueError::new_err)?;
+    Ok(out
+        .into_iter()
+        .map(|c| (c.uci, c.fen, c.placement, c.turn, c.rights, c.key_ep, c.obs_white, c.obs_black,
+                  c.king_capturable, c.halfmove, c.has_moves))
+        .collect())
 }

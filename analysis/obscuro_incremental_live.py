@@ -160,6 +160,42 @@ class IncrementalChessSession:
                 objective='course-fow/sequential-growing-continuation')
         return PartialBlueprint(snapshot, boundary), tuple(groups), tuple(sorted(current)), records, len(sampled), possible
 
+    def _native_evaluators(self):
+        from analysis.obscuro_native_tree import evaluator_for
+        if getattr(self, '_tree_evaluators', None) is None:
+            self._tree_evaluators = [evaluator_for(self.evaluator) for _ in range(2)]
+        return self._tree_evaluators
+
+    def close_native(self):
+        for e in getattr(self, '_tree_evaluators', None) or ():
+            e.close()
+        self._tree_evaluators = None
+
+    def _native_tree_search(self, native, perspective, rng, started, budget, iterations, root, timed):
+        """Whole concurrent search in Rust (fow_rust.ObscuroTree), then replay."""
+        from analysis.obscuro_native_tree import build_tree, apply_log
+        from analysis.obscuro_workers import GrowingWorkerError
+        tree, hist = build_tree(native, perspective, random.Random(native.seed+7919))
+        labels = None if root is None else root[1]
+        elapsed0 = (time.monotonic_ns()-started)/10**9
+        status = tree.search(native.engine, self._native_evaluators(), elapsed0,
+                             budget*.9, budget, budget, iterations, max(iterations*100, 1000),
+                             None if root is None else (root[0], len(labels)),
+                             int(os.environ.get('OBSCURO_NATIVE_OUTSTANDING', '0')))
+        replay = time.monotonic()
+        apply_log(native, tree, hist, perspective)
+        cache = {}
+        for elapsed, support in tree.take_timed():
+            key = tuple(support)
+            if key not in cache:
+                cache[key] = frozenset(labels[i] for i in support)
+            timed.append(RecordedStep(Fraction(round(elapsed*10**9), 10**9), cache[key]))
+        status['replay_seconds'] = time.monotonic()-replay
+        status['evaluator_identities'] = [None, None]
+        if status['errors']:
+            raise GrowingWorkerError('; '.join(status['errors']))
+        return status, bool(status['node_limit'])
+
     def choose(self, belief, legal_actions, *, iterations=100, budget_seconds=None):
         if type(iterations) is not int or iterations < 1:
             raise ValueError('Positive solver iteration limit required')
@@ -196,7 +232,15 @@ class IncrementalChessSession:
         resource_limited = False
         pool = None
         worker_status = {}
+        use_tree = False
         if self.workers == 3:
+            from analysis import obscuro_native_tree
+            use_tree = (not strict and os.environ.get('OBSCURO_NATIVE_TREE', '0') == '1'
+                        and obscuro_native_tree.available() and hasattr(self.evaluator, 'path'))
+        if use_tree:
+            if budget_seconds is None:
+                raise ValueError('Concurrent search requires an explicit wall budget')
+        elif self.workers == 3:
             factory = getattr(self.evaluator, 'peer', None)
             if not callable(factory) or budget_seconds is None:
                 raise ValueError('Concurrent search requires evaluator peers and an explicit wall budget')
@@ -225,13 +269,19 @@ class IncrementalChessSession:
         # With the solver owning the tree, the solver thread drops the GIL in
         # every native pass; a shorter switch interval lets it reacquire the
         # GIL sooner instead of waiting behind expander Python (default 5 ms).
+        if use_tree:
+            worker_status, resource_limited = self._native_tree_search(
+                native, belief.perspective, rng, started, float(budget_seconds), iterations,
+                (native.infosets[root_key], native.actions[root_key]) if shared is not None else None,
+                timed)
+            pool, joined = None, True
         switch = os.environ.get('OBSCURO_SWITCH_INTERVAL')
         previous_switch = sys.getswitchinterval()
         if pool is not None and switch:
             sys.setswitchinterval(float(switch))
         with pool if pool is not None else nullcontext():
             try:
-                for i in range(iterations):
+                for i in (range(0) if use_tree else range(iterations)):
                     if pool is not None and not joined and time.monotonic() >= pool.expand_until:
                         worker_status = pool.stop_and_join()
                         joined = True
@@ -247,7 +297,7 @@ class IncrementalChessSession:
             finally:
                 if pool is not None:
                     worker_status = pool.stop_and_join()
-            if pool is not None and not joined:
+            if pool is not None and not joined and not use_tree:
                 # In-flight evaluation may have published after the last pass.
                 # Finish with a coherent solver iterate on the final fixed tree.
                 solve_once()

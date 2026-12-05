@@ -591,7 +591,7 @@ fn fen_for_uci(fen: &str) -> String {
 
 #[pyclass(unsendable)]
 pub struct ObscuroSfEvaluator {
-    inner: Option<SfEval>,
+    pub(crate) inner: Option<SfEval>,
 }
 
 #[pymethods]

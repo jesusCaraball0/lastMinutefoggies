@@ -8,6 +8,7 @@ separate exact partial-game CFV accounting.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from fractions import Fraction
 import importlib
@@ -969,8 +970,13 @@ class NativeGrowingSearch:
         return history
 
     def snapshot(self):
+        from analysis.obscuro_kluss import trusted_build
         policies = dict(self.policies)
         policies.update(self.current_policy())
+        with (nullcontext() if self.strict else trusted_build()):
+            return self._snapshot(policies)
+
+    def _snapshot(self, policies):
         captured = freeze_blueprint(HistoryForest(tuple(self.nodes[h] for h in sorted(self.nodes))),
             dict(self.base.root_weights), policies, self.evidence,
             version='growing-%s-%s' % (self.iteration, self.revision), objective=self.base.objective)

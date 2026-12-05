@@ -125,9 +125,11 @@ class IncrementalChessSession:
             raise ResourceLimit('Retained model exceeds search bound; no histories were discarded')
         alpha = dict(resolve_distribution(groups).alpha)
         weights = {h: alpha[g.infoset]*p for g in groups for h, p in g.chance}
-        snapshot = freeze_blueprint(HistoryForest(tuple(nodes.values())), weights,
-            policies, evidence, version='turn-%s' % self.turn,
-            objective='course-fow/sequential-growing-continuation')
+        from analysis.obscuro_kluss import trusted_build
+        with (nullcontext() if os.environ.get('OBSCURO_STRICT_AUDIT') == '1' else trusted_build()):
+            snapshot = freeze_blueprint(HistoryForest(tuple(nodes.values())), weights,
+                policies, evidence, version='turn-%s' % self.turn,
+                objective='course-fow/sequential-growing-continuation')
         return PartialBlueprint(snapshot, boundary), tuple(groups), tuple(sorted(current)), records, len(sampled), len(pool)
 
     def choose(self, belief, legal_actions, *, iterations=100, budget_seconds=None):

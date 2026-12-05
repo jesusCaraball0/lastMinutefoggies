@@ -220,3 +220,42 @@ def test_native_child_histories_match_python_path():
                 assert b.turn == b2.turn and b.fen(en_passant='fen') == b2.fen(en_passant='fen')
                 for p in (0, 1):
                     assert _infoset(p, c.private[p]) == _infoset(p, PrivateHistory(c.private[p].events))
+
+
+class TrustedSnapshotEquivalence(unittest.TestCase):
+    _search = SolverFastPathEquivalence._search
+
+    def test_trusted_snapshot_float_evaluation_matches_exact(self):
+        from analysis.obscuro_partial import _evaluate_partial, evaluate_partial
+        for side in (True, False):
+            s = self._search(side)
+            for _ in range(40):
+                s.step()
+                s.expand_next()
+            strict = s.snapshot()
+            s.strict = False
+            trusted = s.snapshot()
+            self.assertTrue(trusted.snapshot.__dict__.get('_trusted'))
+            self.assertEqual(trusted.snapshot.forest.nodes, strict.snapshot.forest.nodes)
+            self.assertEqual(trusted.snapshot.policies, strict.snapshot.policies)
+            self.assertEqual(trusted.snapshot.root_weights, strict.snapshot.root_weights)
+            self.assertEqual(trusted.snapshot.evidence, strict.snapshot.evidence)
+            exact, fast = _evaluate_partial(strict), evaluate_partial(trusted)
+            self.assertIs(evaluate_partial(trusted), fast)  # memoized
+            self.assertAlmostEqual(float(exact.root_value_us), float(fast.root_value_us), places=9)
+            for a, b in zip(exact.nodes, fast.nodes):
+                self.assertEqual(a.history, b.history)
+                self.assertAlmostEqual(float(a.value_us), float(b.value_us), places=9)
+                for x, y in ((a.reach.chance, b.reach.chance), (a.reach.us, b.reach.us),
+                             (a.reach.opponent, b.reach.opponent)):
+                    self.assertAlmostEqual(float(x), float(y), places=9)
+            for a, b in zip(exact.infosets, fast.infosets):
+                self.assertEqual((a.player, a.infoset, a.histories, a.acting), (b.player, b.infoset, b.histories, b.acting))
+                for x, y in ((a.cfv_us, b.cfv_us), (a.normalizer, b.normalizer), (a.sequence_reach, b.sequence_reach)):
+                    self.assertAlmostEqual(float(x), float(y), places=9)
+                self.assertEqual(a.conditional_us is None, b.conditional_us is None)
+                if a.conditional_us is not None:
+                    self.assertAlmostEqual(float(a.conditional_us), float(b.conditional_us), places=7)
+                self.assertEqual([k for k, _ in a.action_cfvs_us], [k for k, _ in b.action_cfvs_us])
+                for (_, x), (_, y) in zip(a.action_cfvs_us, b.action_cfvs_us):
+                    self.assertAlmostEqual(float(x), float(y), places=9)

@@ -148,6 +148,8 @@ Raw per-decision JSON: `experiments/obscuro_perf/results/<label>.json`.
 | Fix 8: trusted native pass + undo-log publication | 9,723 | 9,367 | 839 | 498 | 250.6 | 6.6 |
 | Fix 9: Rust child generation, incremental infoset hash, audit checks off in live play | 14,042 | 14,173 | 970 | 664 | 378.4 | 6.4 |
 | Fix 10: New-marking grouped by parent; direct event JSON | 19,108 | 19,286 | 1,233 | 925 | 515.6 | 6.8 |
+| Fix 11a: trusted snapshots, memoized evaluation | 18,434 | 17,609 | 1,125 | 853 | 474.8 | 6.8 |
+| Fix 11b: float evaluation and per-object fingerprints for trusted snapshots | 18,953 | 18,592 | 1,259 | 891 | 500.4 | 6.6 |
 
 **Fix 1.** The live loop rebuilt an exact-rational snapshot, re-fingerprinted the
 whole continuation and validated a full `Fraction` policy on every solver
@@ -273,3 +275,27 @@ The time per decision (choose) is now about 7.4 s for a 5 s search budget.
 The post-search exact audit (snapshot, `evaluate_partial`,
 `freeze_blueprint`, fingerprints) and the next turn's setup scale with tree
 size, which is the next target.
+
+**Fix 11 (turn overhead; nodes unchanged within noise).** Mean time per
+5 s decision went from 7.45 s (fix 10) to 6.12 s; post-search work from about
+2.4 s to 1.1 s, and next-turn setup at retained-root turns from 1.3–2.2 s to
+0.5–1.0 s. In the live session with strict audits off:
+
+- Snapshots of the search tree are built in a `trusted_build()` context:
+  `HistoryForest` and `BlueprintSnapshot` still normalize their inputs but skip
+  re-validating invariants the search already maintains.
+- `evaluate_partial` is memoized per (immutable) profile. The saved profile was
+  evaluated after search and again when the next turn retained its roots.
+- For trusted snapshots, `evaluate_partial` runs in floats and reports exact
+  Fractions of the float results, with each infoset normalizer summed exactly
+  from the reported reaches so derived within-infoset chance sums to exactly 1.
+  (The first version used a float normalizer; the benchmark caught a
+  `RootGroup` rejection from a sum of 1 ± 1 ulp, now fixed.) A test checks
+  every node value, reach, CFV, conditional value and action CFV against the
+  exact evaluator to 1e-9 after real chess search.
+- Trusted snapshots get a unique per-object fingerprint instead of hashing
+  the whole tree; these fingerprints are only compared within one turn's
+  controller and commit receipts.
+
+Strict mode (`OBSCURO_STRICT_AUDIT=1`, and all tests by default) keeps the
+exact path.

@@ -11,8 +11,9 @@ from fractions import Fraction
 from functools import cached_property
 import hashlib
 import json
+import uuid
 
-from analysis.obscuro_kluss import HistoryForest, ScopedContinuation
+from analysis.obscuro_kluss import HistoryForest, ScopedContinuation, is_trusted_build
 from analysis.obscuro_oracle import rational
 
 
@@ -131,6 +132,21 @@ class BlueprintSnapshot:
         # HistoryForest validates numeric-like inputs but deliberately retains
         # them. A blueprint must own immutable numeric copies, including its
         # continuation utilities and internal chance probabilities.
+        if is_trusted_build():
+            # Live search output: values are already exact Fractions; keep the
+            # forest and skip the invariant re-checks below.
+            if any((n.value_us is not None and type(n.value_us) is not Fraction)
+                   or any(e.probability is not None and type(e.probability) is not Fraction for e in n.edges)
+                   for n in self.forest.nodes):
+                object.__setattr__(self, "forest", HistoryForest(tuple(replace(n,
+                    value_us=rational(n.value_us) if n.value_us is not None else None,
+                    edges=tuple(replace(e, probability=rational(e.probability) if e.probability is not None else None)
+                                for e in n.edges)) for n in self.forest.nodes)))
+            object.__setattr__(self, "root_weights", tuple(sorted((h, rational(p)) for h, p in self.root_weights)))
+            object.__setattr__(self, "policies", tuple(sorted(self.policies, key=lambda p: (p.player, p.infoset))))
+            object.__setattr__(self, "evidence", tuple(sorted(self.evidence, key=lambda e: e.history)))
+            object.__setattr__(self, "_trusted", uuid.uuid4().hex)
+            return
         frozen_nodes = tuple(replace(n,
             value_us=rational(n.value_us) if n.value_us is not None else None,
             edges=tuple(replace(e, probability=rational(e.probability) if e.probability is not None else None)
@@ -205,6 +221,11 @@ class BlueprintSnapshot:
         return {e.history: e.private for e in self.evidence}
 
     def objective_fingerprint(self):
+        # A trusted live snapshot gets a unique per-object identity instead of
+        # hashing the whole tree; its receipts are only compared within a turn.
+        trusted = self.__dict__.get("_trusted")
+        if trusted:
+            return "trusted-objective-" + trusted
         return self._objective_fingerprint
 
     @cached_property
@@ -223,6 +244,9 @@ class BlueprintSnapshot:
                       for e in self.evidence]))
 
     def profile_fingerprint(self):
+        trusted = self.__dict__.get("_trusted")
+        if trusted:
+            return "trusted-profile-" + trusted
         return self._profile_fingerprint
 
     @cached_property

@@ -186,6 +186,18 @@ def evaluate_partial(profile):
     """
     if not isinstance(profile, PartialBlueprint):
         raise TypeError('Expected PartialBlueprint with explicit boundary actors')
+    # The profile is immutable: memoize (the live session evaluates the saved
+    # profile after search and again when the next turn retains its roots).
+    cached = profile.__dict__.get('_evaluation')
+    if cached is not None:
+        return cached
+    trusted = profile.snapshot.__dict__.get('_trusted', False)
+    result = (_evaluate_partial_float if trusted else _evaluate_partial)(profile)
+    object.__setattr__(profile, '_evaluation', result)
+    return result
+
+
+def _evaluate_partial(profile):
     snapshot, boundary = profile.snapshot, profile.boundary_map()
     nodes, policies = snapshot.forest.indexed_nodes, snapshot.policy_map()
     values, reaches = {}, {}
@@ -253,6 +265,87 @@ def evaluate_partial(profile):
             cfv, normalizer, cfv/normalizer if normalizer else None, actions))
     return ProfileEvaluation(profile.profile_id, root_value,
         tuple(NodeEvaluation(h, values[h], reaches[h]) for h in sorted(nodes)), tuple(infosets))
+
+
+def _evaluate_partial_float(profile):
+    """evaluate_partial for a trusted live snapshot, computed in floats.
+
+    Same structure and meaning; results are exact Fractions of the float
+    computation. The exact-arithmetic invariants (common own reach, action CFVs
+    reconstructing the infoset CFV) are not re-checked: rounding makes exact
+    equality meaningless here, and the strict path keeps them.
+    """
+    snapshot = profile.snapshot
+    nodes = snapshot.forest.indexed_nodes
+    policies = {(p.player, p.infoset): {a: float(v) for a, v in p.actions} for p in snapshot.policies}
+    values, reaches = {}, {}
+    stack = []
+
+    def backward(h):
+        n = nodes[h]
+        if n.role in ('leaf', 'terminal'):
+            value = float(n.value_us)
+        elif n.role == 'chance':
+            value = sum(float(e.probability)*backward(e.child) for e in n.edges)
+        else:
+            player = 0 if n.role == 'us' else 1
+            sigma = policies[(player, n.infosets[player])]
+            value = sum(sigma[e.action]*backward(e.child) for e in n.edges)
+        values[h] = value
+        return value
+
+    root_reaches = profile.root_reach_map()
+    root_value = 0.0
+    for h, reach in root_reaches.items():
+        c, u, o = float(reach.chance), float(reach.us), float(reach.opponent)
+        root_value += c*u*o*backward(h)
+        stack.append((h, c, u, o))
+    if profile.prefix_reach is not None:
+        root_value += float(profile.prefix_reach.outside_value_us)
+    while stack:
+        h, c, u, o = stack.pop()
+        reaches[h] = (c, u, o)
+        n = nodes[h]
+        if n.role == 'chance':
+            for e in n.edges:
+                stack.append((e.child, c*float(e.probability), u, o))
+        elif n.role == 'us':
+            sigma = policies[(0, n.infosets[0])]
+            for e in n.edges:
+                stack.append((e.child, c, u*sigma[e.action], o))
+        elif n.role == 'opponent':
+            sigma = policies[(1, n.infosets[1])]
+            for e in n.edges:
+                stack.append((e.child, c, u, o*sigma[e.action]))
+    grouped = {}
+    for n in nodes.values():
+        for player in (0, 1):
+            grouped.setdefault((player, n.infosets[player]), []).append(n.history)
+    F = Fraction
+    infosets = []
+    for (player, info), histories in sorted(grouped.items()):
+        histories = tuple(sorted(histories))
+        acting_role = 'us' if player == 0 else 'opponent'
+        expanded = tuple(h for h in histories if nodes[h].role == acting_role)
+        weights = {h: reaches[h][0]*(reaches[h][2] if player == 0 else reaches[h][1]) for h in histories}
+        normalizer = sum(weights.values())
+        cfv = sum(weights[h]*values[h] for h in histories)
+        actions = ()
+        if expanded:
+            labels = sorted(policies[(player, info)])
+            action_values = {h: {e.action: values[e.child] for e in nodes[h].edges} for h in expanded}
+            actions = tuple((a, F(sum(weights[h]*(action_values[h][a] if h in action_values else values[h])
+                                      for h in histories))) for a in labels)
+        own = reaches[histories[0]][1 if player == 0 else 2]
+        # Exact normalizer over the SAME Fraction reaches reported per node, so
+        # derived within-infoset chance (reach/normalizer) sums to exactly 1.
+        other = 2 if player == 0 else 1
+        exact_norm = sum((F(reaches[h][0])*F(reaches[h][other]) for h in histories), F(0))
+        infosets.append(InfosetEvaluation(player, info, histories, bool(expanded), F(own),
+            F(cfv), exact_norm, F(cfv)/exact_norm if exact_norm else None, actions))
+    node_evals = tuple(NodeEvaluation(h, F(values[h]), Reach(F(reaches[h][0]), F(reaches[h][1]), F(reaches[h][2])))
+                       for h in sorted(nodes))
+    return ProfileEvaluation(profile.profile_id, F(root_value), node_evals, tuple(infosets))
 
 
 def _gift(profile, histories, evaluation):

@@ -771,5 +771,18 @@ changes are meaningful.
   expander threads. Moving Stockfish into our process is not possible without
   rewriting it: Stockfish 14 keeps its search state in globals, so one process
   can hold one engine, and each expander needs its own with its own
-  transposition table to keep the current values. The 1 vs 2 expander
-  comparison needs a 2-CPU container and is still open.
+  transposition table to keep the current values.
+  Measured in a Linux container capped at 2 CPUs and 4 GB (Docker on this Mac,
+  `python:3.14-slim` plus compilers, the v5 ZIP built with `SF_ARCH=armv8`;
+  first 10 Black decisions of `ka7kyuzz`): 2 expanders gave 813k nodes,
+  19.5k expansions and 1,116 solver iterations per move; 1 expander gave 653k
+  nodes, 15.6k expansions and 2,162 iterations. Two expanders stay the default
+  (the paper's configuration): 25% more expansions at the cost of half the
+  iterations. Two CPUs alone cost little here, so the arena's much lower
+  throughput (about 117k nodes per move in a v2 arena game) comes from its
+  slower cores and the gVisor sandbox, not from the core count.
+
+  The arena log also showed 7 of 53 moves left with 0.3 s of search because
+  the belief step took 3–6 s at about 350k states, and in the local v5–v4 match
+  each version lost search for the rest of the game in 2 of 20 games after a
+  belief stall.

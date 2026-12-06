@@ -40,13 +40,32 @@ SF_PATCHES = (
 )
 
 
-def patch_stockfish(search_cpp):
-    text = search_cpp.read_text()
-    for old, new in SF_PATCHES:
+# In-process library (bots/obscuro_native/stockfish_lib): ThreadPool::start_thinking
+# runs the main thread's search on the caller's thread when InlineSearch is set.
+SF_LIB_PATCHES = {
+    'thread.h': (('namespace Stockfish {\n',
+                  'namespace Stockfish {\n\n/// Obscuro in-process library: search on the calling thread.\nextern bool InlineSearch;\n'),),
+    'thread.cpp': (('namespace Stockfish {\n', 'namespace Stockfish {\n\nbool InlineSearch = false;\n'),
+                   ('  main()->start_searching();\n}',
+                    '  if (InlineSearch)\n      main()->search();\n  else\n      main()->start_searching();\n}')),
+}
+
+
+def _apply(path, patches):
+    text = path.read_text()
+    for old, new in patches:
         if text.count(old) != 1:
-            raise SystemExit('Stockfish patch anchor not found: %s' % old)
+            raise SystemExit('Stockfish patch anchor not found in %s: %s' % (path.name, old))
         text = text.replace(old, new)
-    search_cpp.write_text(text)
+    path.write_text(text)
+
+
+def patch_stockfish(src):
+    """Apply SF_PATCHES and SF_LIB_PATCHES to a copied Stockfish 14 src/ and add sf_api.cpp."""
+    _apply(src / 'search.cpp', SF_PATCHES)
+    for name, patches in SF_LIB_PATCHES.items():
+        _apply(src / name, patches)
+    shutil.copyfile(ROOT / 'bots/obscuro_native/stockfish_lib/sf_api.cpp', src / 'sf_api.cpp')
 
 
 def main():
@@ -93,7 +112,7 @@ def main():
         if f.is_file() and (f.suffix in ('.cpp', '.h') or f.name in ('Makefile', 'UNLICENCE', NET)):
             copy(f, out / 'native/stockfish/src' / f.relative_to(sf))
     copy(sf.parent / 'Copying.txt', out / 'LICENSES/stockfish-GPL-3.0.txt')
-    patch_stockfish(out / 'native/stockfish/src/search.cpp')
+    patch_stockfish(out / 'native/stockfish/src')
 
     # ZIP (no symlinks, no caches) and the course upload limits.
     entries = sorted(f for f in out.rglob('*') if f.is_file())

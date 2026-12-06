@@ -328,7 +328,7 @@ fn lean_value(kind: &str, val: i64, board_turn: bool, perspective: bool) -> f64 
 // ---------------------------------------------------------------------------
 // Lean UCI client (one process per evaluator; not shared across threads).
 
-pub(crate) struct SfClient {
+pub(crate) struct SfProcess {
     child: Child,
     stdin: ChildStdin,
     out: BufReader<ChildStdout>,
@@ -348,8 +348,36 @@ const MULTIPV_ALL: usize = 500;
 
 type PerMpv = HashMap<usize, (Option<String>, String, i64)>;
 
-impl SfClient {
-    pub(crate) fn start(path: &str, evalfile: Option<&str>, hash_mb: u32, threads: u32) -> Result<SfClient, String> {
+/// Records the score (and first PV move) of one UCI `info` line by MultiPV index.
+fn parse_info(l: &str, per: &mut PerMpv) {
+    if !l.starts_with("info ") {
+        return;
+    }
+    let t: Vec<&str> = l.split_whitespace().collect();
+    let Some(si) = t.iter().position(|&x| x == "score") else { return };
+    let (Some(kind), Some(val)) = (t.get(si + 1), t.get(si + 2).and_then(|v| v.parse::<i64>().ok())) else {
+        return;
+    };
+    let mpv = match t.iter().position(|&x| x == "multipv") {
+        Some(i) => match t.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
+            Some(v) => v,
+            None => return,
+        },
+        None => 1,
+    };
+    let mv = match t.iter().position(|&x| x == "pv") {
+        Some(i) => match t.get(i + 1) {
+            Some(m) => Some(m.to_string()),
+            None => return,
+        },
+        None => None,
+    };
+    per.insert(mpv, (mv, kind.to_string(), val));
+}
+
+
+impl SfProcess {
+    pub(crate) fn start(path: &str, evalfile: Option<&str>, hash_mb: u32, threads: u32) -> Result<SfProcess, String> {
         let mut child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -359,7 +387,7 @@ impl SfClient {
         let out = BufReader::with_capacity(1 << 16, child.stdout.take().unwrap());
         let depth = std::env::var("FOW_SF_LEAF_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         let movetime = std::env::var("FOW_SF_LEAF_MOVETIME").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
-        let mut c = SfClient { child, stdin, out, multipv: 1, depth, movetime, name: String::new(), pending: String::new() };
+        let mut c = SfProcess { child, stdin, out, multipv: 1, depth, movetime, name: String::new(), pending: String::new() };
         c.send("uci")?;
         loop {
             let line = c.line()?;
@@ -437,42 +465,141 @@ impl SfClient {
             if l.starts_with("bestmove") {
                 return Ok(per);
             }
-            if !l.starts_with("info ") {
+            parse_info(&l, &mut per);
+        }
+    }
+    fn query(&mut self, fen: &str, multipv: usize) -> Result<PerMpv, String> {
+        self.set_multipv(multipv)?;
+        self.position(fen)?;
+        self.go_read()
+    }
+}
+
+impl Drop for SfProcess {
+    fn drop(&mut self) {
+        let _ = self.send("quit");
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-process Stockfish (bots/obscuro_native/stockfish_lib): a private copy of
+// libsf.so per engine, because Stockfish keeps its engine in globals. Same
+// search and output lines as the UCI process, without pipes or a second
+// process (system calls are costly under the arena's gVisor sandbox).
+
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
+extern "C" {
+    fn dlopen(filename: *const std::os::raw::c_char, flag: std::os::raw::c_int) -> *mut std::os::raw::c_void;
+    fn dlsym(handle: *mut std::os::raw::c_void, symbol: *const std::os::raw::c_char) -> *mut std::os::raw::c_void;
+    fn dlerror() -> *const std::os::raw::c_char;
+}
+const RTLD_NOW: std::os::raw::c_int = 2;
+#[cfg(target_os = "macos")]
+const RTLD_LOCAL: std::os::raw::c_int = 4;
+#[cfg(not(target_os = "macos"))]
+const RTLD_LOCAL: std::os::raw::c_int = 0;
+
+type SfInitFn = unsafe extern "C" fn(*const std::os::raw::c_char, i32, *const std::os::raw::c_char) -> i32;
+type SfGoFn = unsafe extern "C" fn(*const std::os::raw::c_char, i32, i32, *mut u8, i32) -> i32;
+
+pub(crate) struct SfLib {
+    go: SfGoFn,
+    depth: u32,
+    buf: Vec<u8>,
+}
+
+// The library copy belongs to this engine alone; it is used by one thread at a time.
+unsafe impl Send for SfLib {}
+
+static LIB_COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl SfLib {
+    fn start(lib: &std::path::Path, binary: &str, evalfile: Option<&str>, hash_mb: u32) -> Result<SfLib, String> {
+        use std::ffi::{CStr, CString};
+        // Each dlopen of a distinct file gets its own globals; the copy is
+        // unlinked once mapped, so it leaves no file behind.
+        let k = LIB_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut copy = std::env::temp_dir();
+        copy.push(format!("obscuro-libsf-{}-{}.so", std::process::id(), k));
+        std::fs::copy(lib, &copy).map_err(|e| format!("cannot copy {}: {e}", lib.display()))?;
+        let c_copy = CString::new(copy.to_string_lossy().as_bytes()).unwrap();
+        let handle = unsafe { dlopen(c_copy.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        let _ = std::fs::remove_file(&copy);
+        if handle.is_null() {
+            let err = unsafe { CStr::from_ptr(dlerror()) }.to_string_lossy().into_owned();
+            return Err(format!("cannot load {}: {err}", lib.display()));
+        }
+        let sym = |name: &str| -> Result<*mut std::os::raw::c_void, String> {
+            let n = CString::new(name).unwrap();
+            let p = unsafe { dlsym(handle, n.as_ptr()) };
+            if p.is_null() { Err(format!("{name} missing in {}", lib.display())) } else { Ok(p) }
+        };
+        let init: SfInitFn = unsafe { std::mem::transmute(sym("sf_init")?) };
+        let go: SfGoFn = unsafe { std::mem::transmute(sym("sf_go")?) };
+        let ef = CString::new(evalfile.unwrap_or("")).unwrap();
+        let a0 = CString::new(binary).unwrap();
+        if unsafe { init(ef.as_ptr(), hash_mb as i32, a0.as_ptr()) } != 0 {
+            return Err("in-process stockfish: network not loaded".into());
+        }
+        let depth = std::env::var("FOW_SF_LEAF_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        Ok(SfLib { go, depth, buf: vec![0u8; 1 << 16] })
+    }
+    fn query(&mut self, fen: &str, multipv: usize) -> Result<PerMpv, String> {
+        let f = std::ffi::CString::new(fen).map_err(|_| "bad FEN".to_string())?;
+        loop {
+            let n = unsafe { (self.go)(f.as_ptr(), multipv as i32, self.depth as i32, self.buf.as_mut_ptr(), self.buf.len() as i32) };
+            if n < -1 {
+                self.buf.resize((-n) as usize, 0);
                 continue;
             }
-            let t: Vec<&str> = l.split_whitespace().collect();
-            let Some(si) = t.iter().position(|&x| x == "score") else { continue };
-            let (Some(kind), Some(val)) = (t.get(si + 1), t.get(si + 2).and_then(|v| v.parse::<i64>().ok())) else {
-                continue;
-            };
-            let mpv = match t.iter().position(|&x| x == "multipv") {
-                Some(i) => match t.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
-                    Some(v) => v,
-                    None => continue,
-                },
-                None => 1,
-            };
-            let mv = match t.iter().position(|&x| x == "pv") {
-                Some(i) => match t.get(i + 1) {
-                    Some(m) => Some(m.to_string()),
-                    None => continue,
-                },
-                None => None,
-            };
-            per.insert(mpv, (mv, kind.to_string(), val));
+            if n < 0 {
+                return Err("in-process stockfish not initialised".into());
+            }
+            let text = std::str::from_utf8(&self.buf[..n as usize]).map_err(|e| e.to_string())?;
+            let mut per: PerMpv = HashMap::new();
+            for l in text.lines() {
+                parse_info(l, &mut per);
+            }
+            return Ok(per);
+        }
+    }
+}
+
+/// The leaf engine: the in-process library when `libsf.so` sits next to the
+/// Stockfish binary (unless OBSCURO_SF_INPROC=0), else the UCI process.
+pub(crate) enum SfClient {
+    Process(SfProcess),
+    Lib(SfLib, String),
+}
+
+impl SfClient {
+    pub(crate) fn start(path: &str, evalfile: Option<&str>, hash_mb: u32, threads: u32) -> Result<SfClient, String> {
+        let lib = std::path::Path::new(path).with_file_name(if cfg!(target_os = "macos") { "libsf.dylib" } else { "libsf.so" });
+        let lib = if lib.exists() { lib } else { std::path::Path::new(path).with_file_name("libsf.so") };
+        if lib.exists() && threads == 1 && std::env::var("OBSCURO_SF_INPROC").map_or(true, |v| v != "0") {
+            return Ok(SfClient::Lib(SfLib::start(&lib, path, evalfile, hash_mb)?, "Stockfish 14 (in-process)".into()));
+        }
+        Ok(SfClient::Process(SfProcess::start(path, evalfile, hash_mb, threads)?))
+    }
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            SfClient::Process(p) => &p.name,
+            SfClient::Lib(_, n) => n,
+        }
+    }
+    fn query(&mut self, fen: &str, multipv: usize) -> Result<PerMpv, String> {
+        match self {
+            SfClient::Process(p) => p.query(fen, multipv),
+            SfClient::Lib(l, _) => l.query(fen, multipv),
         }
     }
     fn children_eval(&mut self, fen: &str, n: usize) -> Result<HashMap<String, (String, i64)>, String> {
-        debug_assert!(n <= MULTIPV_ALL);
-        self.set_multipv(if n <= MULTIPV_ALL { MULTIPV_ALL } else { n })?;
-        self.position(fen)?;
-        let per = self.go_read()?;
+        let per = self.query(fen, if n <= MULTIPV_ALL { MULTIPV_ALL } else { n })?;
         Ok(per.into_values().filter_map(|(m, k, v)| m.map(|m| (m, (k, v)))).collect())
     }
     fn single_eval(&mut self, fen: &str) -> Result<Option<(String, i64)>, String> {
-        self.set_multipv(1)?;
-        self.position(fen)?;
-        let per = self.go_read()?;
+        let per = self.query(fen, 1)?;
         if per.is_empty() {
             return Ok(None);
         }
@@ -481,13 +608,6 @@ impl SfClient {
             per[&k].clone()
         });
         Ok(Some((e.1, e.2)))
-    }
-}
-
-impl Drop for SfClient {
-    fn drop(&mut self) {
-        let _ = self.send("quit");
-        let _ = self.child.wait();
     }
 }
 
@@ -542,9 +662,9 @@ impl SfEval {
         if let Some(c) = self.children_cache.get(&key) {
             return Ok(c.clone());
         }
-        let t = std::time::Instant::now();
+        let t = crate::fastclock::FastInstant::now();
         let raw = self.client.children_eval(&fen_for_uci(fen), n);
-        self.sf_seconds += t.elapsed().as_secs_f64();
+        self.sf_seconds += t.secs();
         let raw = raw?;
         let out: HashMap<String, f64> = raw
             .into_iter()
@@ -563,9 +683,9 @@ impl SfEval {
         if let Some(v) = self.eval_cache.get(&key) {
             return Ok(*v);
         }
-        let t = std::time::Instant::now();
+        let t = crate::fastclock::FastInstant::now();
         let single = self.client.single_eval(&fen_for_uci(fen));
-        self.sf_seconds += t.elapsed().as_secs_f64();
+        self.sf_seconds += t.secs();
         let v = match single? {
             None => 0.0,
             Some((k, val)) => lean_value(&k, val, board.turn, perspective),
@@ -641,7 +761,7 @@ impl ObscuroSfEvaluator {
     }
 
     fn name(&self) -> String {
-        self.inner.as_ref().map(|e| e.client.name.clone()).unwrap_or_default()
+        self.inner.as_ref().map(|e| e.client.name().to_string()).unwrap_or_default()
     }
 
     fn children_for(&mut self, py: Python<'_>, parent_fen: &str, side: bool, children: Vec<(String, String)>) -> PyResult<Vec<f64>> {

@@ -24,7 +24,9 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::fastclock::FastInstant;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -813,9 +815,9 @@ impl PassScratch {
         order.sort_by_key(|&i| roots[i]);
         for i in order {
             values[i] = if weights[i] == 0.0 {
-                let t = Instant::now();
+                let t = FastInstant::now();
                 let value = self.eval(eng, roots[i], pw);
-                self.zero_seconds += t.elapsed().as_secs_f64();
+                self.zero_seconds += t.secs();
                 if tw == pw { value } else { -value }
             } else {
                 self.collect(eng, roots[i], tw, pw, weights[i])
@@ -1191,14 +1193,14 @@ impl TreeState {
             let fast = !checked && self.fast_pass && eng.kluss_keep.is_none();
             let in_pass = fast && self.native_index.is_some();
             if !in_pass {
-                let t = Instant::now();
+                let t = FastInstant::now();
                 self.mark_seen(eng, player, pw);
-                self.status.mark_seconds += t.elapsed().as_secs_f64();
+                self.status.mark_seconds += t.secs();
             }
-            let t = Instant::now();
+            let t = FastInstant::now();
             values = if checked {
                 let v = eng.frozen_pass_inner(self.roots.clone(), true, player == 0, pw.clone())?;
-                self.status.checked_seconds += t.elapsed().as_secs_f64();
+                self.status.checked_seconds += t.secs();
                 v
             } else if fast {
                 if in_pass {
@@ -1216,7 +1218,7 @@ impl TreeState {
                     }
                 }
                 let v = v?;
-                self.status.fast_seconds += t.elapsed().as_secs_f64();
+                self.status.fast_seconds += t.secs();
                 v
             } else {
                 eng.frozen_pass_trusted(self.roots.clone(), true, player == 0, pw.clone())?
@@ -1777,7 +1779,7 @@ fn expander_loop(rx: Arc<Mutex<Receiver<Task>>>, tx: Sender<TaskResult>, stop: A
         };
         match task {
             Ok(t) => {
-                let t0 = Instant::now();
+                let t0 = FastInstant::now();
                 let (res, own) = match t.slot {
                     None => (expand(&t.payload, perspective, &mut eval), None),
                     Some(slot) => match derive(&t.payload, slot, perspective) {
@@ -1788,7 +1790,7 @@ fn expander_loop(rx: Arc<Mutex<Receiver<Task>>>, tx: Sender<TaskResult>, stop: A
                         Err(e) => (Err(e), None),
                     },
                 };
-                if tx.send((t.h, res, t0.elapsed().as_secs_f64(), own)).is_err() {
+                if tx.send((t.h, res, t0.secs(), own)).is_err() {
                     break;
                 }
             }
@@ -1819,7 +1821,7 @@ struct Loop<'a> {
     st: &'a mut TreeState,
     eng: &'a mut EqEngine,
     p: &'a SearchParams,
-    t0: Instant,
+    t0: FastInstant,
     tasks: Option<Sender<Task>>,
     results: Receiver<TaskResult>,
     stop: Arc<AtomicBool>,
@@ -1837,7 +1839,7 @@ struct Loop<'a> {
 
 impl Loop<'_> {
     fn elapsed(&self) -> f64 {
-        self.p.elapsed0 + self.t0.elapsed().as_secs_f64()
+        self.p.elapsed0 + self.t0.secs()
     }
 
     fn publish_result(&mut self, (h, res, secs, own): TaskResult) {
@@ -1853,7 +1855,7 @@ impl Loop<'_> {
         self.st.status.evaluations += 1;
         self.st.status.expand_seconds += secs;
         self.ema_expand = if self.ema_expand == 0.0 { secs } else { 0.9 * self.ema_expand + 0.1 * secs };
-        let t = Instant::now();
+        let t = FastInstant::now();
         match self.st.publish(self.eng, h, kids, own) {
             Ok(Published::Done) => {
                 self.st.status.publications += 1;
@@ -1876,7 +1878,7 @@ impl Loop<'_> {
                 self.stop.store(true, Ordering::Release);
             }
         }
-        self.st.status.publish_seconds += t.elapsed().as_secs_f64();
+        self.st.status.publish_seconds += t.secs();
     }
 
     fn drain(&mut self) {
@@ -1901,7 +1903,7 @@ impl Loop<'_> {
         } else {
             4
         };
-        let t = Instant::now();
+        let t = FastInstant::now();
         let mut tries = 0;
         while self.inflight.len() < target && self.st.status.attempts < self.p.max_attempts && tries < 4 * target {
             tries += 1;
@@ -1941,7 +1943,7 @@ impl Loop<'_> {
             }
         }
         self.st.status.max_inflight = self.st.status.max_inflight.max(self.inflight.len());
-        self.st.status.select_seconds += t.elapsed().as_secs_f64();
+        self.st.status.select_seconds += t.secs();
     }
 
     fn stop_and_join(&mut self) {
@@ -1958,20 +1960,20 @@ impl Loop<'_> {
     }
 
     fn solve_once(&mut self, joined: bool) -> PyResult<()> {
-        let t = Instant::now();
+        let t = FastInstant::now();
         self.st.half_step(self.eng, 0, &self.weights)?;
-        let first = t.elapsed().as_secs_f64();
+        let first = t.secs();
         self.st.status.step_seconds += first;
         // Selection reads the last completed iteration's root margins.
         if !joined && self.st.iteration > 0 {
             self.last_step = first;
             self.service();
         }
-        let t = Instant::now();
+        let t = FastInstant::now();
         let values = self.st.half_step(self.eng, 1, &self.weights)?;
         self.st.finish_step(values)?;
         self.weights = self.st.root_weights();
-        self.last_step = t.elapsed().as_secs_f64();
+        self.last_step = t.secs();
         self.st.status.step_seconds += self.last_step;
         let now = self.elapsed();
         self.st.record_timed(self.eng, self.p.root, now);
@@ -2671,7 +2673,7 @@ impl ObscuroTree {
                 st,
                 eng: &mut eng,
                 p: &params,
-                t0: Instant::now(),
+                t0: FastInstant::now(),
                 tasks: Some(task_tx),
                 results: res_rx,
                 stop,
@@ -2717,6 +2719,7 @@ impl ObscuroTree {
         d.set_item("deadline_overrun_seconds", s.deadline_overrun_seconds)?;
         d.set_item("expand_seconds", s.expand_seconds)?;
         d.set_item("sf_seconds", sf_seconds)?;
+        d.set_item("fast_clock", crate::fastclock::is_fast())?;
         d.set_item("publish_seconds", s.publish_seconds)?;
         d.set_item("select_seconds", s.select_seconds)?;
         d.set_item("step_seconds", s.step_seconds)?;

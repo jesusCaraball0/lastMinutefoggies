@@ -814,3 +814,29 @@ first 10 Black decisions of `ka7kyuzz`:
   finish in 600 s, so no time cap could have saved it. On the 10 big-belief
   games: mid-game breakdowns 4/20 sides → 0/20, slowest step 60 s → 5 s,
   9 repairs over 6 sides.
+
+## In-process Stockfish and a syscall-free clock — December 6, 2026 (v7)
+
+Same gVisor setup; one bundle with the changes toggled by environment
+(`OBSCURO_SF_INPROC`, `OBSCURO_FAST_CLOCK`), runs interleaved because a macOS
+update was loading the host. Mean of the three quietest rounds:
+
+| Configuration | Nodes/move | Expansions | Solver iterations | Stockfish ms/expansion |
+| --- | --- | --- | --- | --- |
+| UCI process, system clock (v6) | 410k | 10.6k | 2,070 | 0.69 |
+| In-process Stockfish | 806k | 20.3k | 1,040 | 0.26 |
+| In-process + CPU-counter clock | 834k | 20.4k | 1,290 | 0.26 |
+| Same, without gVisor | 777k | 20.4k | 1,290 | 0.28 |
+
+- **In-process Stockfish** (`bots/obscuro_native/stockfish_lib`): Stockfish 14
+  built as `libsf.so`; each engine loads a private copy (Stockfish keeps its
+  engine in globals) and searches on the expander's own thread. No pipes and no
+  second process: expansions per move roughly double under gVisor, and the
+  sandbox no longer costs measurable throughput. Results are identical to the
+  UCI binary (600 positions, MultiPV 500 and 1; `build.sh` checks one position
+  against UCI). Solver iterations drop because each pass covers a larger tree.
+- **CPU-counter clock** (`fastclock.rs`): `cntvct_el0` / TSC instead of
+  `Instant` in the tree and evaluator. Expansions unchanged, solver iterations
+  about 24% higher. On the x86 arena gVisor's vDSO may already make clock reads
+  cheap, so the gain there may be smaller.
+- Build on 1 core: 63 s → 73 s (Stockfish objects linked twice).

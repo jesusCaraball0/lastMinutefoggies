@@ -31,6 +31,11 @@ ZIP on the Submit page.
 | `native/stockfish/src/` | Stockfish 14 source and `nn-3475407dc199.nnue`, so its Makefile does not download |
 | `LICENSES/` | Misty and Stockfish GPL-3.0 texts |
 
+`build.sh` also links the same Stockfish objects into `bin/libsf.so` (with
+`sf_api.cpp` from `bots/obscuro_native/stockfish_lib`). The evaluator loads a private
+copy per engine and searches in-process (`OBSCURO_SF_INPROC=0` keeps the UCI
+process); the network is read from `bin/` (`NNUE_EMBEDDING_OFF`).
+
 `make_submission.py` applies a two-line patch to `search.cpp` (`SF_PATCHES`): Stockfish 14 reads
 the clock once per root move to decide whether to print progress after 3 s, and every
 clock read is a slow syscall under gVisor. The patch skips that check at depth 1. Under

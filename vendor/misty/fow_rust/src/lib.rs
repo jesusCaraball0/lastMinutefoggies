@@ -15,6 +15,7 @@ use dashmap::DashSet;
 use pyo3::prelude::*;
 mod obscuro_children;
 mod obscuro_sf;
+mod fastclock;
 mod obscuro_tree;
 use rayon::prelude::*;
 

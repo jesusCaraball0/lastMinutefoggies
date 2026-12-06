@@ -507,43 +507,108 @@ pub(crate) struct SfLib {
     go: SfGoFn,
     depth: u32,
     buf: Vec<u8>,
+    slot: usize,
 }
 
 // The library copy belongs to this engine alone; it is used by one thread at a time.
 unsafe impl Send for SfLib {}
 
-static LIB_COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Library copies in use: an engine takes the lowest free slot and returns it
+/// when dropped, so a later engine reuses that copy (after `ucinewgame`).
+static LIB_SLOTS: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+
+fn take_slot() -> usize {
+    let mut v = LIB_SLOTS.lock().unwrap();
+    let k = v.iter().position(|used| !used).unwrap_or(v.len());
+    if k == v.len() {
+        v.push(true);
+    } else {
+        v[k] = true;
+    }
+    k
+}
+
+impl Drop for SfLib {
+    fn drop(&mut self) {
+        if let Some(used) = LIB_SLOTS.lock().unwrap().get_mut(self.slot) {
+            *used = false;
+        }
+    }
+}
+
+/// dlopen with RTLD_LOCAL; Err carries dlerror().
+fn open_local(path: &std::path::Path) -> Result<*mut std::os::raw::c_void, String> {
+    let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    let handle = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+    if handle.is_null() {
+        let err = unsafe { std::ffi::CStr::from_ptr(dlerror()) }.to_string_lossy().into_owned();
+        return Err(format!("{}: {err}", path.display()));
+    }
+    Ok(handle)
+}
 
 impl SfLib {
+    /// Each distinct file dlopen'ed gets its own Stockfish globals. Slot k
+    /// uses `libsf-k.so` made by build.sh beside `libsf.so`; failing that, a
+    /// copy beside it or in the temp directory (removed once mapped). Some
+    /// sandboxes mount /tmp noexec, and the runtime directory may be
+    /// read-only, hence the build-time copies.
     fn start(lib: &std::path::Path, binary: &str, evalfile: Option<&str>, hash_mb: u32) -> Result<SfLib, String> {
-        use std::ffi::{CStr, CString};
-        // Each dlopen of a distinct file gets its own globals; the copy is
-        // unlinked once mapped, so it leaves no file behind.
-        let k = LIB_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut copy = std::env::temp_dir();
-        copy.push(format!("obscuro-libsf-{}-{}.so", std::process::id(), k));
-        std::fs::copy(lib, &copy).map_err(|e| format!("cannot copy {}: {e}", lib.display()))?;
-        let c_copy = CString::new(copy.to_string_lossy().as_bytes()).unwrap();
-        let handle = unsafe { dlopen(c_copy.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        let _ = std::fs::remove_file(&copy);
-        if handle.is_null() {
-            let err = unsafe { CStr::from_ptr(dlerror()) }.to_string_lossy().into_owned();
-            return Err(format!("cannot load {}: {err}", lib.display()));
+        use std::ffi::CString;
+        let k = take_slot();
+        let mut errors = Vec::new();
+        let mut handle = None;
+        let prebuilt = lib.with_file_name(format!("libsf-{k}.so"));
+        if prebuilt.exists() {
+            match open_local(&prebuilt) {
+                Ok(h) => handle = Some(h),
+                Err(e) => errors.push(e),
+            }
         }
+        if handle.is_none() {
+            let name = format!("obscuro-libsf-{}-{}.so", std::process::id(), k);
+            for copy in [lib.with_file_name(&name), std::env::temp_dir().join(&name)] {
+                if let Err(e) = std::fs::copy(lib, &copy) {
+                    errors.push(format!("copy to {}: {e}", copy.display()));
+                    continue;
+                }
+                let r = open_local(&copy);
+                let _ = std::fs::remove_file(&copy);
+                match r {
+                    Ok(h) => {
+                        handle = Some(h);
+                        break;
+                    }
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
+        let release = |e: String| {
+            if let Some(used) = LIB_SLOTS.lock().unwrap().get_mut(k) {
+                *used = false;
+            }
+            e
+        };
+        let Some(handle) = handle else {
+            return Err(release(format!("cannot load in-process stockfish: {}", errors.join("; "))));
+        };
         let sym = |name: &str| -> Result<*mut std::os::raw::c_void, String> {
             let n = CString::new(name).unwrap();
             let p = unsafe { dlsym(handle, n.as_ptr()) };
             if p.is_null() { Err(format!("{name} missing in {}", lib.display())) } else { Ok(p) }
         };
-        let init: SfInitFn = unsafe { std::mem::transmute(sym("sf_init")?) };
-        let go: SfGoFn = unsafe { std::mem::transmute(sym("sf_go")?) };
+        let init: SfInitFn = unsafe { std::mem::transmute(sym("sf_init").map_err(release)?) };
+        let newgame: unsafe extern "C" fn() = unsafe { std::mem::transmute(sym("sf_newgame").map_err(release)?) };
+        let go: SfGoFn = unsafe { std::mem::transmute(sym("sf_go").map_err(release)?) };
         let ef = CString::new(evalfile.unwrap_or("")).unwrap();
         let a0 = CString::new(binary).unwrap();
         if unsafe { init(ef.as_ptr(), hash_mb as i32, a0.as_ptr()) } != 0 {
-            return Err("in-process stockfish: network not loaded".into());
+            return Err(release("in-process stockfish: network not loaded".into()));
         }
+        // A reused copy starts like a fresh process (empty hash table).
+        unsafe { newgame() };
         let depth = std::env::var("FOW_SF_LEAF_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-        Ok(SfLib { go, depth, buf: vec![0u8; 1 << 16] })
+        Ok(SfLib { go, depth, buf: vec![0u8; 1 << 16], slot: k })
     }
     fn query(&mut self, fen: &str, multipv: usize) -> Result<PerMpv, String> {
         let f = std::ffi::CString::new(fen).map_err(|_| "bad FEN".to_string())?;
@@ -578,7 +643,11 @@ impl SfClient {
         let lib = std::path::Path::new(path).with_file_name(if cfg!(target_os = "macos") { "libsf.dylib" } else { "libsf.so" });
         let lib = if lib.exists() { lib } else { std::path::Path::new(path).with_file_name("libsf.so") };
         if lib.exists() && threads == 1 && std::env::var("OBSCURO_SF_INPROC").map_or(true, |v| v != "0") {
-            return Ok(SfClient::Lib(SfLib::start(&lib, path, evalfile, hash_mb)?, "Stockfish 14 (in-process)".into()));
+            match SfLib::start(&lib, path, evalfile, hash_mb) {
+                Ok(l) => return Ok(SfClient::Lib(l, "Stockfish 14 (in-process)".into())),
+                // Same engine as a process: slower in a sandbox, never wrong.
+                Err(e) => eprintln!("[obscuro] {e}; using the Stockfish process instead"),
+            }
         }
         Ok(SfClient::Process(SfProcess::start(path, evalfile, hash_mb, threads)?))
     }

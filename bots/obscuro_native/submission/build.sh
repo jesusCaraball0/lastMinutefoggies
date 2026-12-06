@@ -35,6 +35,9 @@ make -C native/stockfish/src -j"$JOBS" build ARCH="$ARCH" EXTRACXXFLAGS="$SF_FLA
     || { tail -40 native/stockfish-build.log; exit 1; }
 cp native/stockfish/src/stockfish bin/stockfish
 cp native/stockfish/src/libsf.so bin/libsf.so
+# One file per engine (Stockfish's globals are per loaded file), made here
+# because /tmp may be noexec and the runtime directory read-only.
+for k in 0 1 2 3 4 5 6 7; do cp bin/libsf.so bin/libsf-$k.so; done
 cp native/stockfish/src/$NET bin/$NET
 echo "[build] stockfish done after $(( $(date +%s) - started ))s"
 
@@ -73,8 +76,11 @@ lib = fow_rust.ObscuroSfEvaluator('bin/stockfish')
 os.environ['OBSCURO_SF_INPROC'] = '0'
 uci = fow_rust.ObscuroSfEvaluator('bin/stockfish')
 del os.environ['OBSCURO_SF_INPROC']
-if 'in-process' not in lib.name() or lib.value(fen, True) != uci.value(fen, True):
-    raise SystemExit('[build] in-process stockfish differs from UCI: %r' % lib.name())
-print('[build] in-process stockfish matches UCI')
+if 'in-process' not in lib.name():
+    print('[build] WARNING: in-process stockfish unavailable, using the UCI process')
+elif lib.value(fen, True) != uci.value(fen, True):
+    raise SystemExit('[build] in-process stockfish differs from UCI')
+else:
+    print('[build] in-process stockfish matches UCI')
 PY
 echo "[build] finished in $(( $(date +%s) - started ))s"

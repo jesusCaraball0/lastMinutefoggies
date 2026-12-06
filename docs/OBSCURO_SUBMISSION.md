@@ -81,11 +81,13 @@ workspace.
 - **Memory (4 GiB per bot).** Belief cap about 467,000 states (`--belief-memory-gb 0.5`
   at 1,150 B/state; a belief step peaks near 2.5 KB/state, measured), sampled above
   that; tree cap 1,500,000 nodes (about 0.5 KB each), SF14 evaluator caches cleared at 20,000
-  positions (`OBSCURO_SF_CACHE_ENTRIES`). If resident memory passes 2.6 GiB the
-  carried tree and caches are dropped; above 3.2 GiB it plays the fallback move
-  and queues belief steps until memory allows a search again.
+  positions (`OBSCURO_SF_CACHE_ENTRIES`). If resident memory passes 2.9 GiB the
+  carried tree and caches are dropped; above 3.5 GiB it plays the fallback move
+  and queues belief steps until memory allows a search again. These limits include
+  the in-process Stockfish engines (about 0.1 GB each); they were 2.6/3.2 GiB when
+  Stockfish ran as separate processes.
 - **Threads.** Rayon is capped at 2 threads; one solver and two expander threads
-  plus three Stockfish processes.
+  plus three Stockfish engines, in-process (`libsf.so`) or as UCI processes.
 - Telemetry: one JSON line per move in `/tmp/obscuro-PID.jsonl`.
 
 The research runners and their defaults are unchanged.

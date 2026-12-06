@@ -149,9 +149,12 @@ def main(argv=None):
                    help='time allowance for one move\'s belief steps (sampled-belief recovery)')
     p.add_argument('--belief-rescue-seconds', type=float, default=60.0,
                    help='longest anchor resample after the exact belief replay overruns (capped at a third of the clock)')
-    p.add_argument('--rss-soft-gb', type=float, default=2.6,
+    # In-process Stockfish (about 0.1 GB per engine, three engines) now counts
+    # toward this process; the limits rose by the same 0.3 GB, so the total
+    # footprint they allow is unchanged.
+    p.add_argument('--rss-soft-gb', type=float, default=2.9,
                    help='above this, drop the carried tree and caches before searching')
-    p.add_argument('--rss-hard-gb', type=float, default=3.2,
+    p.add_argument('--rss-hard-gb', type=float, default=3.5,
                    help='above this (after trimming), play the fallback move instead of searching')
     p.add_argument('--telemetry', type=Path, default=None,
                    help='default: /tmp/obscuro-PID.jsonl; "-" disables')

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Download completed FOW replays where both teams' current Elo is >= 1800.
+"""Download completed FOW replays where both teams' (or, with --require either,
+at least one team's) current Elo is >= --min-elo (default 1800).
 
 Install requirements.txt first. Run: python download_games.py
 Ratings are a single leaderboard snapshot, not the ratings at game time.
@@ -109,7 +110,7 @@ def valid_replay(replay, game_id):
                     for frame in frames))
 
 
-def download(output, minimum_elo, interval, listing_interval=1.0):
+def download(output, minimum_elo, interval, listing_interval=1.0, require="both"):
     client = Client(interval, listing_interval=listing_interval)
     leaderboard = client.get("/api/leaderboard")
     snapshot_at = utc_now()
@@ -131,7 +132,8 @@ def download(output, minimum_elo, interval, listing_interval=1.0):
     cursor = None
     seen_cursors = set()
     seen_games = set()
-    print(f"{len(eligible)}/{len(players)} teams have current Elo >= {minimum_elo:g}.",
+    print(f"{len(eligible)}/{len(players)} teams have current Elo >= {minimum_elo:g}; "
+          f"keeping games where {require} side(s) qualify.",
           flush=True)
     with tqdm(desc="Games scanned", unit="game", dynamic_ncols=True) as progress:
         while True:
@@ -160,7 +162,9 @@ def download(output, minimum_elo, interval, listing_interval=1.0):
                     # Never guess identity from historical display names.
                     stats["unknownTeams"] += 1
                     continue
-                if white not in eligible or black not in eligible:
+                if require == "both" and (white not in eligible or black not in eligible):
+                    continue
+                if require == "either" and white not in eligible and black not in eligible:
                     continue
                 stats["qualifying"] += 1
                 path = output / f"{game_id}.json"
@@ -186,7 +190,7 @@ def download(output, minimum_elo, interval, listing_interval=1.0):
                 # Keep all API fields intact, adding provenance for this selection.
                 replay["downloadMetadata"] = {
                     "downloadedAt": utc_now(), "leaderboardFetchedAt": snapshot_at,
-                    "minimumElo": minimum_elo,
+                    "minimumElo": minimum_elo, "require": require,
                     "whiteCurrentElo": ratings[white], "blackCurrentElo": ratings[black],
                     "gameListing": game,
                 }
@@ -203,7 +207,7 @@ def download(output, minimum_elo, interval, listing_interval=1.0):
             seen_cursors.add(cursor)
     save_json(metadata / "last_run.json", {
         "finishedAt": utc_now(), "leaderboardFetchedAt": snapshot_at,
-        "minimumElo": minimum_elo, "stats": stats, "unavailableGameIds": unavailable_ids,
+        "minimumElo": minimum_elo, "require": require, "stats": stats, "unavailableGameIds": unavailable_ids,
     })
     print(f"Finished. Replays: {output.resolve()}\n{json.dumps(stats)}", flush=True)
     return 1 if stats["unavailable"] else 0
@@ -215,6 +219,8 @@ def main():
                         help="destination directory (default: game_data beside this script)")
     parser.add_argument("--min-elo", type=float, default=1800,
                         help="inclusive current Elo threshold (default: 1800)")
+    parser.add_argument("--require", choices=("both", "either"), default="both",
+                        help="both teams must meet --min-elo, or at least one (default: both)")
     parser.add_argument("--interval", type=float, default=1 / 9,
                         help="minimum seconds between all requests; at least 1/9 (default: 1/9)")
     parser.add_argument("--listing-interval", type=float, default=1.0,
@@ -227,7 +233,7 @@ def main():
     if not math.isfinite(args.listing_interval) or args.listing_interval < 1:
         parser.error("--listing-interval must be finite and at least 1 second")
     try:
-        return download(args.output, args.min_elo, args.interval, args.listing_interval)
+        return download(args.output, args.min_elo, args.interval, args.listing_interval, args.require)
     except KeyboardInterrupt:
         print("\nStopped. Saved replays are preserved; rerun to skip them.", file=sys.stderr)
         return 130

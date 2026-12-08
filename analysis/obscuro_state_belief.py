@@ -360,7 +360,9 @@ def _advance_scored(native, view, own_action):
     if scorer is None or own_action is not None:
         return native.advance(view, own_action)
     started = time.monotonic()
-    rows, queries = native.opponent_queries(scorer.window)
+    # Only the heaviest states get the model (scorer.top, None: all); the rest
+    # get uniform odds over their legal moves.
+    rows, queries = native.opponent_queries(scorer.window, getattr(scorer, 'top', None))
     logp = scorer.score(queries)
     NativeStateBelief.last_model_step = dict(states=len(rows), queries=len(queries),
                                              seconds=time.monotonic() - started)

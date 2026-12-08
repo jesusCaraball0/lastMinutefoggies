@@ -24,6 +24,7 @@ except ImportError:
 class FakeScorer:
     """π(move) ∝ exp(to_square / 10) over the legal moves; records queries."""
     window = 8
+    top = None
 
     def __init__(self):
         self.seen = []
@@ -150,6 +151,43 @@ class BeliefWeights(unittest.TestCase):
                 board.push(move)
                 belief = belief.advance(observation(board, False), own_action=move.uci())
         self.assertAlmostEqual(sum(belief.weights), 1.0, places=9)
+
+    def test_top_k_scores_heaviest_and_gives_rest_uniform_odds(self):
+        board = FowBoard()
+        belief = self.cls.initial(True, max_states=100000)
+        rng = random.Random(4)
+        for ply in range(6):
+            if board.turn:
+                move = rng.choice(fow_moves(board))
+                board.push(move)
+                belief = belief.advance(observation(board, True), own_action=move.uci())
+                continue
+            self.scorer.top = 3
+            parents = list(zip(belief.histories, belief.weights))
+            heavy = sorted(parents, key=lambda rw: (-rw[1], rw[0].history))[:3]
+            reply = rng.choice(fow_moves(board))
+            board.push(reply)
+            view = observation(board, True)
+            belief = belief.advance(view)
+            self.assertLessEqual(len(self.scorer.seen[-1]), 3)
+            scored = {r.fen for r, _ in heavy} if len(parents) > 3 else {r.fen for r, _ in parents}
+            expected = {}
+            for r, w in parents:
+                b = FowBoard(r.fen)
+                pi = fake_pi(b) if r.fen in scored else {m: 1 / len(fow_moves(b)) for m in fow_moves(b)}
+                for m, p in pi.items():
+                    b.push(m)
+                    if observation(b, True) == view:
+                        key = ' '.join(b.fen(en_passant='fen').split()[:4])
+                        expected[key] = expected.get(key, 0.0) + w * p
+                    b.pop()
+            total = sum(expected.values())
+            got = {}
+            for r, w in zip(belief.histories, belief.weights):
+                key = ' '.join(r.fen.split()[:4])
+                got[key] = got.get(key, 0.0) + w
+            for k in got:
+                self.assertAlmostEqual(got[k], expected[k] / total, places=9)
 
     def test_tiny_model_scorer_end_to_end(self):
         import torch

@@ -143,6 +143,9 @@ def main(argv=None):
     p.add_argument('--opponent-model', type=Path, default=None,
                    help='opponent-model checkpoint (opponent_model/train.py best.pt): weight belief '
                         'states by pi(opponent move); needs torch. Default: uniform belief')
+    p.add_argument('--opponent-model-top', type=int, default=256,
+                   help='heaviest belief states scored by the model per opponent move; the rest '
+                        'get uniform odds (default: %(default)s)')
     p.add_argument('--opponent-model-floor', type=float, default=0.02,
                    help='uniform-over-legal share mixed into pi (default: %(default)s)')
     p.add_argument('--belief-memory-gb', type=float, default=0.5,
@@ -206,7 +209,8 @@ def main(argv=None):
         if args.opponent_model is not None:
             from opponent_model.scorer import OpponentScorer
             NativeStateBelief.opponent_scorer = OpponentScorer.load(
-                args.opponent_model, mover_white=not side, floor=args.opponent_model_floor)
+                args.opponent_model, mover_white=not side, floor=args.opponent_model_floor,
+                top=args.opponent_model_top)
         evaluator = ChessEvaluator(args.stockfish, network=args.network)
         session = IncrementalChessSession(evaluator=evaluator, max_nodes=args.max_nodes, seed=seed,
                                           min_roots=args.min_roots, workers=args.workers,

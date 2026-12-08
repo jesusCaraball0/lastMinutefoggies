@@ -660,15 +660,23 @@ fn logaddexp(a: f64, b: f64) -> f64 {
 }
 
 /// Opponent-model scores for one opponent move: per parent (internal index)
-/// a row, per row the legal moves (encoded, sorted) and their log π.
+/// a row, per row the legal moves (encoded, sorted) and their log π. Row
+/// `UNSCORED`: the parent was not sent to the model; its moves get uniform
+/// odds 1 / (number of legal moves).
+const UNSCORED: u32 = u32::MAX;
+
 struct Scores {
     rows: Vec<u32>,
     table: Vec<Vec<(u16, f64)>>,
 }
 
 impl Scores {
-    fn logp(&self, parent: usize, m: Mv) -> Option<f64> {
-        let row = &self.table[*self.rows.get(parent)? as usize];
+    fn logp(&self, parent: usize, m: Mv, legal_count: usize) -> Option<f64> {
+        let r = *self.rows.get(parent)?;
+        if r == UNSCORED {
+            return Some(-(legal_count as f64).ln());
+        }
+        let row = &self.table[r as usize];
         let c = encode(m);
         row.binary_search_by(|e| e.0.cmp(&c)).ok().map(|i| row[i].1)
     }
@@ -819,6 +827,7 @@ impl CourseStateBelief {
                     };
                     // The opponent's view at its decision (only on its move).
                     let opp_view = if own_mv.is_none() { Some(parent.pos.observation(!persp)) } else { None };
+                    let legal_count = moves.len();
                     let mut out = Vec::new();
                     for m in moves {
                         let (logw, ring) = match &opp_view {
@@ -826,7 +835,7 @@ impl CourseStateBelief {
                             Some(v) => {
                                 let lp = match scores {
                                     None => 0.0,
-                                    Some(sc) => sc.logp(parent_index, m)
+                                    Some(sc) => sc.logp(parent_index, m, legal_count)
                                         .ok_or("Opponent scores miss a legal move of a state")?,
                                 };
                                 (parent.logw + lp, shifted(&parent.ring, decision_hash(v, encode(m))))
@@ -917,7 +926,7 @@ impl CourseStateBelief {
         let scores = match (rows, legal, logp) {
             (None, None, None) => None,
             (Some(rows), Some(legal), Some(logp)) => {
-                if legal.len() != logp.len() || rows.iter().any(|&r| r as usize >= legal.len()) {
+                if legal.len() != logp.len() || rows.iter().any(|&r| r != UNSCORED && r as usize >= legal.len()) {
                     return Err(pyo3::exceptions::PyValueError::new_err("Opponent score rows/tables mismatch"));
                 }
                 let mut table = Vec::with_capacity(legal.len());
@@ -1128,8 +1137,11 @@ impl CourseStateBelief {
     /// order, for `advance`; per row: the opponent's views before its last
     /// `window - 1` decisions then its current view, the moves it made at
     /// those decisions (UCI), and its legal moves (UCI, sorted)).
+    /// With `top`, only the `top` heaviest states are queried; the others get
+    /// row UNSCORED (uniform odds over their legal moves in `advance`).
     #[allow(clippy::type_complexity)]
-    fn opponent_queries(&self, py: Python<'_>, window: usize)
+    #[pyo3(signature = (window, top=None))]
+    fn opponent_queries(&self, py: Python<'_>, window: usize, top: Option<usize>)
         -> PyResult<(Vec<u32>, Vec<(Vec<String>, Vec<String>, Vec<String>)>)> {
         if window < 1 || window > RING + 1 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!("window must be 1..={}", RING + 1)));
@@ -1139,6 +1151,20 @@ impl CourseStateBelief {
         }
         let opp = !self.perspective;
         Ok(py.detach(|| {
+            let mut chosen = vec![true; self.states.len()];
+            if let Some(k) = top {
+                if k < self.states.len() {
+                    // Heaviest first; ties by the smallest history (deterministic).
+                    let mut idx: Vec<usize> = (0..self.states.len()).collect();
+                    idx.sort_by(|&a, &b| self.states[b].logw.partial_cmp(&self.states[a].logw)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| history_cmp(&self.states[a].path, &self.states[b].path)));
+                    chosen = vec![false; self.states.len()];
+                    for &i in &idx[..k] {
+                        chosen[i] = true;
+                    }
+                }
+            }
             let keys: Vec<(u64, [u64; RING], Vec<u16>)> = self.states.par_iter().map(|s| {
                 let mut legal: Vec<u16> = s.pos.fow_moves().into_iter().map(encode).collect();
                 legal.sort_unstable();
@@ -1148,6 +1174,10 @@ impl CourseStateBelief {
             let mut rows = Vec::with_capacity(keys.len());
             let mut reps: Vec<usize> = Vec::new();
             for (i, k) in keys.iter().enumerate() {
+                if !chosen[i] {
+                    rows.push(UNSCORED);
+                    continue;
+                }
                 let next = reps.len() as u32;
                 let r = *index.entry(k).or_insert_with(|| { reps.push(i); next });
                 rows.push(r);

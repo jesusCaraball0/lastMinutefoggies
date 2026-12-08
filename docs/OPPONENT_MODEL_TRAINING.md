@@ -130,6 +130,23 @@ Three levels, in order:
   the 10-layer model 5.7 ms per state, so ~290 s for 51k states. Scoring every
   state with the big model is not feasible; a subset scheme is needed (open).
 
+### 2026-12-07: which states get the model (Jesus: top-weighted only)
+
+- Each opponent move, only the **256 heaviest states** (`--opponent-model-top`)
+  go to the model; every other state gets uniform odds 1/|legal| for its
+  moves. Ties are broken by the smallest history, so it is deterministic.
+  Chosen over a second small distilled model (needs another training run) and
+  a random subset (wastes the model on states that barely matter).
+- Measured with an untrained 10-layer model in a 16-ply game (CPU, contended):
+  ~1.2 s per opponent move for 256 states. That time comes out of the move's
+  search budget, so the cutoff may need to drop to 128 at 5 s per move.
+- How the last 8 turns are known for a searched board: nothing extra is
+  stored. Each state keeps its full move path; `opponent_queries` replays it
+  and records the opponent's view before each of its moves. When several
+  histories merge into one state, the representative history is used (their
+  weights still add); after a belief repair the pre-repair history is
+  approximate.
+
 ## Results
 
 None yet: waiting for the ≥ 1700 download. The pipeline was smoke-tested on 7

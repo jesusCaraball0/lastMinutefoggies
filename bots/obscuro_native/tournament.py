@@ -140,6 +140,11 @@ def main(argv=None):
     p.add_argument('--workers', type=int, choices=(1, 3), default=3)
     p.add_argument('--min-roots', type=int, default=256)
     add_root_arguments(p)
+    p.add_argument('--opponent-model', type=Path, default=None,
+                   help='opponent-model checkpoint (opponent_model/train.py best.pt): weight belief '
+                        'states by pi(opponent move); needs torch. Default: uniform belief')
+    p.add_argument('--opponent-model-floor', type=float, default=0.02,
+                   help='uniform-over-legal share mixed into pi (default: %(default)s)')
     p.add_argument('--belief-memory-gb', type=float, default=0.5,
                    help='belief state cap at 1,150 B/state; a step peaks near 2.5 KB/state')
     p.add_argument('--max-nodes', type=int, default=1500000)
@@ -198,6 +203,10 @@ def main(argv=None):
         from analysis.obscuro_chess_game import ResourceLimit
         max_states = int(args.belief_memory_gb * 2**30 / NATIVE_BELIEF_BYTES_PER_STATE)
         belief = NativeStateBelief.initial(side, max_states=max_states)
+        if args.opponent_model is not None:
+            from opponent_model.scorer import OpponentScorer
+            NativeStateBelief.opponent_scorer = OpponentScorer.load(
+                args.opponent_model, mover_white=not side, floor=args.opponent_model_floor)
         evaluator = ChessEvaluator(args.stockfish, network=args.network)
         session = IncrementalChessSession(evaluator=evaluator, max_nodes=args.max_nodes, seed=seed,
                                           min_roots=args.min_roots, workers=args.workers,
@@ -293,7 +302,8 @@ def main(argv=None):
                     share = available / 20 + 0.8 * increment
                     # The belief step is charged to this move's time as well.
                     budget = max(0.3, min(args.search_seconds, share) - belief_seconds - overrun)
-                    info.update(belief_seconds=belief_seconds, states=belief.size, budget=budget)
+                    info.update(belief_seconds=belief_seconds, states=belief.size, budget=budget,
+                                opponent_model=type(belief).last_model_step)
                     if available > args.emergency_seconds / 2 and budget > 0.05:
                         search_started = time.monotonic()
                         result = session.choose(belief, sorted(legal_uci), iterations=10000000,

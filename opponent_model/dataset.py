@@ -243,3 +243,31 @@ def _load(path):
     settings = dict(min_elo=float(z["min_elo"]), flip=bool(z["flip"]))
     return _Flat(z["views"], z["moves"], z["plies"], z["elo"], z["start"], z["legal"], z["legal_at"],
                  [str(g) for g in z["games"]]), settings
+
+
+def encode_query(views, moves, legal, mover_white, window=WINDOW, flip=True):
+    """One model input from raw strings, in exactly the training format.
+
+    views: the mover's observations before its last decisions, oldest first,
+    ending with the current one; moves: the UCI moves it made at all but the
+    current decision; legal: its legal UCI moves now. Returns (views [W,64],
+    moves [W], valid [W], legal mask [4096]) as int64/bool numpy arrays and the
+    class id of every legal move (promotions share their from/to class).
+    """
+    if len(moves) != len(views) - 1 or not views:
+        raise ValueError("Need one more view than moves")
+    mirror = flip and not mover_white
+    views, moves = list(views)[-window:], list(moves)[-(window - 1):] if window > 1 else []
+    n = len(views)
+    out_views = np.full((window, 64), PAD, np.int64)
+    out_moves = np.full(window, PAD_MOVE, np.int64)
+    valid = np.zeros(window, bool)
+    for k, v in enumerate(views):
+        out_views[window - n + k] = [TOKEN[s] for s in (flip_view(v) if mirror else v)]
+    for k, m in enumerate(moves):
+        out_moves[window - n + k] = move_index(chess.Move.from_uci(m), mirror)
+    valid[window - n:] = True
+    classes = [move_index(chess.Move.from_uci(m), mirror) for m in legal]
+    mask = np.zeros(MOVES, bool)
+    mask[classes] = True
+    return out_views, out_moves, valid, mask, classes

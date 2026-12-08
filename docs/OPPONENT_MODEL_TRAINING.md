@@ -105,6 +105,31 @@ Three levels, in order:
 - **Run command:**
   `python -m opponent_model.train --data game_data_1700 --cache out/cache/opponent_<snapshot>_elo1700.npz --out out/opponent/<run>`
 
+### 2026-12-07: belief integration
+
+- **Weights live in the Rust belief** (`course_belief.rs`). Each state carries
+  a log weight. On the opponent's move, a child gets parent log weight +
+  log π(move | parent); several histories reaching one state add (log-sum-exp).
+  Our own moves, repairs and subsamples carry weights unchanged. Without a
+  scorer nothing changes (uniform).
+- **Opponent history per state:** `CourseStateBelief.opponent_queries(window)`
+  replays each state's representative path and returns the opponent's views
+  before its last 7 decisions, the moves it made, its current view and its
+  legal moves: the same format as training (`encode_query`; a test checks it
+  equals the dataset items for a whole game).
+- **Search:** `NativeStateBelief.weights` (key order) feeds fresh root
+  sampling's weighted half and the KL prior.
+- **Tournament driver:** `--opponent-model best.pt` (needs torch, so not
+  arena-ready yet), `--opponent-model-floor` (default 0.02). Promotions: the
+  queen promotion takes the from/to class probability, under-promotions 1% of it.
+- **Superseded: "one model call per distinct opponent view".** Measured on a
+  real game: 51,154 states gave 51,154 distinct queries. States differ in where
+  the opponent's own pieces are, which the opponent always sees, so its views
+  differ in every state. The grouping stays (free), but it does not cut cost.
+- **Cost (measured, CPU, contended):** building queries 0.3 s for 51k states;
+  the 10-layer model 5.7 ms per state, so ~290 s for 51k states. Scoring every
+  state with the big model is not feasible; a subset scheme is needed (open).
+
 ## Results
 
 None yet: waiting for the ≥ 1700 download. The pipeline was smoke-tested on 7
@@ -114,8 +139,8 @@ local games (it trains, evaluates, fits a temperature and writes
 ## Open questions
 
 - Is the window of 8 right? Try 4 / 8 / 16 once data is in.
-- How much do beliefs collapse when grouped by the opponent's view history
-  (the model only needs one evaluation per distinct view)? Measure on replays.
+- Which states get the big model each move (top by weight, sampled, a cheap
+  model for the rest)? Needed because scoring all states is ~1000x too slow.
 - ε for the floor and how to update weights when the opponent's move is only
   partly observed (we see its effects, not the move itself): sum π over the
   opponent moves consistent with what we observed.

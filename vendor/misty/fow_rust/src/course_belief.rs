@@ -20,12 +20,20 @@
 //! when a capture is possible (XFEN), which changes the FEN text.
 //! Equivalence is established by differential tests against the Python
 //! reference (`analysis/test_obscuro_native_belief.py`).
+//!
+//! Opponent-model weights: every state carries a log weight (0 = uniform) and
+//! a ring of hashes of the opponent's last decisions (view, move). On an
+//! opponent move, `advance` can take per-state move log-probabilities from an
+//! opponent model (`opponent_queries` groups states whose opponent saw the
+//! same recent history, so the model runs once per group); a child's log
+//! weight is its parent's plus log π(move), and states merged into one key add
+//! their weights. Without scores, weights are carried unchanged.
 
 use std::sync::{Arc, RwLock};
 
 use pyo3::prelude::*;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use shakmaty::{attacks, Bitboard, Board, Color, Piece, Role, Square};
 
 const RANK_1: u64 = 0xff;
@@ -612,12 +620,58 @@ impl Pos {
     }
 }
 
+/// Opponent decisions remembered per state for model grouping (window - 1).
+const RING: usize = 7;
+
 #[derive(Clone)]
 struct CState {
     pos: Pos,
     path: Box<[u16]>,
     rel: Box<[u32]>, // relevant repetition positions, chronological
     fix: Option<Arc<Fix>>, // last repair along the path (None: plain replay)
+    logw: f64,       // opponent-model log weight (unnormalised; 0 = uniform)
+    ring: [u64; RING], // hashes of the opponent's last decisions, oldest first (0 = none)
+}
+
+fn decision_hash(view: &str, code: u16) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = FxHasher::default();
+    view.hash(&mut h);
+    code.hash(&mut h);
+    h.finish() | 1
+}
+
+fn shifted(ring: &[u64; RING], h: u64) -> [u64; RING] {
+    let mut out = [0u64; RING];
+    out[..RING - 1].copy_from_slice(&ring[1..]);
+    out[RING - 1] = h;
+    out
+}
+
+fn logaddexp(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    let m = a.max(b);
+    m + ((a - m).exp() + (b - m).exp()).ln()
+}
+
+/// Opponent-model scores for one opponent move: per parent (internal index)
+/// a row, per row the legal moves (encoded, sorted) and their log π.
+struct Scores {
+    rows: Vec<u32>,
+    table: Vec<Vec<(u16, f64)>>,
+}
+
+impl Scores {
+    fn logp(&self, parent: usize, m: Mv) -> Option<f64> {
+        let row = &self.table[*self.rows.get(parent)? as usize];
+        let c = encode(m);
+        row.binary_search_by(|e| e.0.cmp(&c)).ok().map(|i| row[i].1)
+    }
 }
 
 /// A repair (see `repair`): after the first `depth` moves of the path the
@@ -687,6 +741,8 @@ struct Candidate {
     parent_rel: Vec<u32>, // already filtered by the child's castling rights
     key: PosKey,
     fix: Option<Arc<Fix>>,
+    logw: f64,
+    ring: [u64; RING],
 }
 
 enum Step {
@@ -719,7 +775,7 @@ impl CourseStateBelief {
         })
     }
 
-    fn step(&self, view: &str, own_action: Option<&str>) -> PyResult<Step> {
+    fn step(&self, view: &str, own_action: Option<&str>, scores: Option<&Scores>) -> PyResult<Step> {
         let own = self.turn_white == self.perspective;
         if own != own_action.is_some() {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -733,11 +789,18 @@ impl CourseStateBelief {
             None => None,
         };
         let persp = self.perspective;
+        if let Some(sc) = scores {
+            if own_mv.is_some() || sc.rows.len() != self.states.len() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Opponent scores need the opponent to move and one row per state"));
+            }
+        }
         let mut merged: FxHashMap<(PosHash, Box<[(u32, u32)]>), CState> = FxHashMap::default();
-        for chunk in self.states.chunks(4096) {
-            let produced: Vec<Result<Vec<Candidate>, ()>> = {
+        for (ci, chunk) in self.states.chunks(4096).enumerate() {
+            let produced: Vec<Result<Vec<Candidate>, &'static str>> = {
                 let t = self.table.read().unwrap();
-                chunk.par_iter().map(|parent| {
+                chunk.par_iter().enumerate().map(|(pi, parent)| {
+                    let parent_index = ci * 4096 + pi;
                     let count = |k: &PosKey, rel: &[u32]| -> usize {
                         t.index.get(k).map_or(0, |id| rel.iter().filter(|r| *r == id).count())
                     };
@@ -748,14 +811,27 @@ impl CourseStateBelief {
                     let moves: Vec<Mv> = match own_mv {
                         Some(m) => {
                             if !moves.contains(&m) {
-                                return Err(());
+                                return Err("Own executable action must be legal in every feasible state");
                             }
                             vec![m]
                         }
                         None => moves,
                     };
+                    // The opponent's view at its decision (only on its move).
+                    let opp_view = if own_mv.is_none() { Some(parent.pos.observation(!persp)) } else { None };
                     let mut out = Vec::new();
                     for m in moves {
+                        let (logw, ring) = match &opp_view {
+                            None => (parent.logw, parent.ring),
+                            Some(v) => {
+                                let lp = match scores {
+                                    None => 0.0,
+                                    Some(sc) => sc.logp(parent_index, m)
+                                        .ok_or("Opponent scores miss a legal move of a state")?,
+                                };
+                                (parent.logw + lp, shifted(&parent.ring, decision_hash(v, encode(m))))
+                            }
+                        };
                         let child = parent.pos.push(m);
                         if child.observation(persp) != view {
                             continue;
@@ -771,15 +847,15 @@ impl CourseStateBelief {
                         let mut path = Vec::with_capacity(parent.path.len() + 1);
                         path.extend_from_slice(&parent.path);
                         path.push(encode(m));
-                        out.push(Candidate { pos: child, path: path.into_boxed_slice(), parent_rel, key, fix: parent.fix.clone() });
+                        out.push(Candidate { pos: child, path: path.into_boxed_slice(), parent_rel, key,
+                                             fix: parent.fix.clone(), logw, ring });
                     }
                     Ok(out)
                 }).collect()
             };
             let mut t = self.table.write().unwrap();
             for result in produced {
-                let candidates = result.map_err(|_| pyo3::exceptions::PyValueError::new_err(
-                    "Own executable action must be legal in every feasible state"))?;
+                let candidates = result.map_err(pyo3::exceptions::PyValueError::new_err)?;
                 for c in candidates {
                     let mut rel = c.parent_rel;
                     rel.push(t.intern(c.key));
@@ -787,12 +863,16 @@ impl CourseStateBelief {
                     let k = (c.pos.hash_key(), multiset(&rel));
                     match merged.get_mut(&k) {
                         Some(prev) => {
+                            // Several histories reach this state: probabilities add.
+                            let logw = logaddexp(prev.logw, c.logw);
                             if history_cmp(&c.path, &prev.path) == std::cmp::Ordering::Less {
-                                *prev = CState { pos: c.pos, path: c.path, rel, fix: c.fix };
+                                *prev = CState { pos: c.pos, path: c.path, rel, fix: c.fix, logw, ring: c.ring };
+                            } else {
+                                prev.logw = logw;
                             }
                         }
                         None => {
-                            merged.insert(k, CState { pos: c.pos, path: c.path, rel, fix: c.fix });
+                            merged.insert(k, CState { pos: c.pos, path: c.path, rel, fix: c.fix, logw: c.logw, ring: c.ring });
                             if merged.len() > self.max_states {
                                 return Ok(Step::Limit);
                             }
@@ -818,19 +898,46 @@ impl CourseStateBelief {
         let pos = Pos::start();
         let table = Arc::new(RwLock::new(PosTable::default()));
         let id = table.write().unwrap().intern(pos.key());
-        let state = CState { pos, path: Box::new([]), rel: Box::new([id]), fix: None };
+        let state = CState { pos, path: Box::new([]), rel: Box::new([id]), fix: None, logw: 0.0, ring: [0; RING] };
         Ok(CourseStateBelief { perspective: perspective_white, max_states, turn_white: true,
                                states: vec![state], table, order: Default::default() })
     }
 
     /// Returns the next belief, "limit" (more than max_states) or "empty".
-    #[pyo3(signature = (view, own_action=None))]
-    fn advance(&self, py: Python<'_>, view: &str, own_action: Option<&str>) -> PyResult<Py<PyAny>> {
+    /// On an opponent move, optional opponent-model scores: `rows` (one per
+    /// state, from `opponent_queries`), and per row the legal UCI moves and
+    /// their log-probabilities. Children then carry parent weight times π.
+    #[pyo3(signature = (view, own_action=None, rows=None, legal=None, logp=None))]
+    fn advance(&self, py: Python<'_>, view: &str, own_action: Option<&str>, rows: Option<Vec<u32>>,
+               legal: Option<Vec<Vec<String>>>, logp: Option<Vec<Vec<f64>>>) -> PyResult<Py<PyAny>> {
         if view.len() != 64 || !view.bytes().all(|c| b"?PNBRQKpnbrqk-".contains(&c)) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "Expected the referee's 64-character private observation"));
         }
-        let step = py.detach(|| self.step(view, own_action))?;
+        let scores = match (rows, legal, logp) {
+            (None, None, None) => None,
+            (Some(rows), Some(legal), Some(logp)) => {
+                if legal.len() != logp.len() || rows.iter().any(|&r| r as usize >= legal.len()) {
+                    return Err(pyo3::exceptions::PyValueError::new_err("Opponent score rows/tables mismatch"));
+                }
+                let mut table = Vec::with_capacity(legal.len());
+                for (moves, lps) in legal.iter().zip(&logp) {
+                    if moves.len() != lps.len() || lps.iter().any(|x| x.is_nan() || *x > 1e-9) {
+                        return Err(pyo3::exceptions::PyValueError::new_err("Opponent log-probabilities must align with moves and be <= 0"));
+                    }
+                    let mut row = Vec::with_capacity(moves.len());
+                    for (u, &lp) in moves.iter().zip(lps) {
+                        let m = parse_uci(u).ok_or_else(|| pyo3::exceptions::PyValueError::new_err("bad uci in scores"))?;
+                        row.push((encode(m), lp));
+                    }
+                    row.sort_by_key(|e| e.0);
+                    table.push(row);
+                }
+                Some(Scores { rows, table })
+            }
+            _ => return Err(pyo3::exceptions::PyValueError::new_err("rows, legal and logp go together")),
+        };
+        let step = py.detach(|| self.step(view, own_action, scores.as_ref()))?;
         Ok(match step {
             Step::Limit => "limit".into_pyobject(py)?.into_any().unbind(),
             Step::Empty => "empty".into_pyobject(py)?.into_any().unbind(),
@@ -873,7 +980,7 @@ impl CourseStateBelief {
             let view_b = view.as_bytes();
             let mut merged: FxHashMap<PosHash, CState> = FxHashMap::default();
             for chunk in order.chunks(1024) {
-                let produced: Vec<Vec<(Pos, Box<[u16]>, Option<Arc<Fix>>)>> = chunk.par_iter().map(|&pi| {
+                let produced: Vec<Vec<(Pos, Box<[u16]>, Option<Arc<Fix>>, f64, [u64; RING])>> = chunk.par_iter().map(|&pi| {
                     let parent = &self.states[pi];
                     let mut rng = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ pi as u64;
                     let moves = parent.pos.fow_moves();
@@ -881,28 +988,35 @@ impl CourseStateBelief {
                         Some(m) => if moves.contains(&m) { vec![m] } else { Vec::new() },
                         None => moves,
                     };
+                    let opp_view = if own_mv.is_none() { Some(parent.pos.observation(!persp)) } else { None };
                     let mut out = Vec::new();
                     for m in moves {
+                        let ring = match &opp_view {
+                            Some(v) => shifted(&parent.ring, decision_hash(v, encode(m))),
+                            None => parent.ring,
+                        };
                         if let Some(p) = repaired(&parent.pos.push(m), view_b, persp, &mut rng) {
                             let mut path = Vec::with_capacity(parent.path.len() + 1);
                             path.extend_from_slice(&parent.path);
                             path.push(encode(m));
                             let fix = Some(Arc::new(Fix { pos: p.clone(), depth: path.len(), prev: parent.fix.clone() }));
-                            out.push((p, path.into_boxed_slice(), fix));
+                            out.push((p, path.into_boxed_slice(), fix, parent.logw, ring));
                         }
                     }
                     out
                 }).collect();
-                for (p, path, fix) in produced.into_iter().flatten() {
+                for (p, path, fix, logw, ring) in produced.into_iter().flatten() {
                     match merged.get_mut(&p.hash_key()) {
                         Some(prev) => {
+                            prev.logw = logaddexp(prev.logw, logw);
                             if history_cmp(&path, &prev.path) == std::cmp::Ordering::Less {
                                 prev.path = path;
                                 prev.fix = fix;
+                                prev.ring = ring;
                             }
                         }
                         None => {
-                            merged.insert(p.hash_key(), CState { pos: p, path, rel: Box::new([]), fix });
+                            merged.insert(p.hash_key(), CState { pos: p, path, rel: Box::new([]), fix, logw, ring });
                         }
                     }
                 }
@@ -947,9 +1061,11 @@ impl CourseStateBelief {
                 let k = (st.pos.hash_key(), multiset(&st.rel));
                 match merged.get_mut(&k) {
                     Some(prev) => {
+                        let logw = logaddexp(prev.logw, st.logw);
                         if history_cmp(&st.path, &prev.path) == std::cmp::Ordering::Less {
                             *prev = st.clone();
                         }
+                        prev.logw = logw;
                     }
                     None => {
                         merged.insert(k, st.clone());
@@ -992,6 +1108,72 @@ impl CourseStateBelief {
         items.sort();
         let target: SortKey = (fen.to_string(), items);
         order.binary_search_by(|&i| sort_key(&self.states[i as usize], &t).cmp(&target)).ok()
+    }
+
+    /// Normalised opponent-model weights in key order (uniform: all equal).
+    fn weights(&self, py: Python<'_>) -> Vec<f64> {
+        let order = py.detach(|| self.order());
+        let top = self.states.iter().map(|s| s.logw).fold(f64::NEG_INFINITY, f64::max);
+        if !top.is_finite() {
+            return vec![1.0 / self.states.len() as f64; self.states.len()];
+        }
+        let w: Vec<f64> = order.iter().map(|&i| (self.states[i as usize].logw - top).exp()).collect();
+        let total: f64 = w.iter().sum();
+        w.into_iter().map(|x| x / total).collect()
+    }
+
+    /// Opponent-model queries, the opponent to move: states grouped by what
+    /// the opponent has seen (its last RING decisions' view and move, and its
+    /// current view) and legal moves. Returns (row per state in internal
+    /// order, for `advance`; per row: the opponent's views before its last
+    /// `window - 1` decisions then its current view, the moves it made at
+    /// those decisions (UCI), and its legal moves (UCI, sorted)).
+    #[allow(clippy::type_complexity)]
+    fn opponent_queries(&self, py: Python<'_>, window: usize)
+        -> PyResult<(Vec<u32>, Vec<(Vec<String>, Vec<String>, Vec<String>)>)> {
+        if window < 1 || window > RING + 1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!("window must be 1..={}", RING + 1)));
+        }
+        if self.turn_white == self.perspective {
+            return Err(pyo3::exceptions::PyValueError::new_err("opponent_queries needs the opponent to move"));
+        }
+        let opp = !self.perspective;
+        Ok(py.detach(|| {
+            let keys: Vec<(u64, [u64; RING], Vec<u16>)> = self.states.par_iter().map(|s| {
+                let mut legal: Vec<u16> = s.pos.fow_moves().into_iter().map(encode).collect();
+                legal.sort_unstable();
+                (decision_hash(&s.pos.observation(opp), u16::MAX), s.ring, legal)
+            }).collect();
+            let mut index: FxHashMap<&(u64, [u64; RING], Vec<u16>), u32> = FxHashMap::default();
+            let mut rows = Vec::with_capacity(keys.len());
+            let mut reps: Vec<usize> = Vec::new();
+            for (i, k) in keys.iter().enumerate() {
+                let next = reps.len() as u32;
+                let r = *index.entry(k).or_insert_with(|| { reps.push(i); next });
+                rows.push(r);
+            }
+            let queries = reps.par_iter().map(|&i| {
+                let s = &self.states[i];
+                let (_, events) = replay(&s.path, &s.fix, opp);
+                let mut decisions: Vec<(String, String)> = Vec::new();
+                let mut last = String::new();
+                for (kind, value) in events {
+                    if kind == "observation" {
+                        last = value;
+                    } else {
+                        decisions.push((last.clone(), value));
+                    }
+                }
+                let keep = decisions.len().saturating_sub(window - 1);
+                let mut views: Vec<String> = decisions[keep..].iter().map(|d| d.0.clone()).collect();
+                let moves: Vec<String> = decisions[keep..].iter().map(|d| d.1.clone()).collect();
+                views.push(s.pos.observation(opp));
+                let mut legal: Vec<String> = keys[i].2.iter().map(|&c| uci(decode(c))).collect();
+                legal.sort();
+                (views, moves, legal)
+            }).collect();
+            (rows, queries)
+        }))
     }
 
     /// (history, fen, repetition positions, opponent private events) of the

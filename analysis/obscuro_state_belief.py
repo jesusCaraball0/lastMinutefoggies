@@ -353,6 +353,20 @@ def _sub_deadline(seconds):
         NativeStateBelief.deadline = saved
 
 
+def _advance_scored(native, view, own_action):
+    """native.advance, weighting children by the opponent model on the
+    opponent's move when ``NativeStateBelief.opponent_scorer`` is set."""
+    scorer = NativeStateBelief.opponent_scorer
+    if scorer is None or own_action is not None:
+        return native.advance(view, own_action)
+    started = time.monotonic()
+    rows, queries = native.opponent_queries(scorer.window)
+    logp = scorer.score(queries)
+    NativeStateBelief.last_model_step = dict(states=len(rows), queries=len(queries),
+                                             seconds=time.monotonic() - started)
+    return native.advance(view, None, rows, [q[2] for q in queries], logp)
+
+
 class NativeStateBelief:
     """``ExactStateBelief`` backed by ``fow_rust.CourseStateBelief``.
 
@@ -422,6 +436,18 @@ class NativeStateBelief:
     deadline = None
     # Count of particle repairs in this process (telemetry).
     repairs = 0
+    # Opponent model (opponent_model.scorer.OpponentScorer or None: uniform).
+    # When set, each opponent move multiplies every state's weight by
+    # π(move | what the opponent saw); see course_belief.rs.
+    opponent_scorer = None
+    last_model_step = None
+
+    @property
+    def weights(self):
+        """Per-state weights in key order (sum 1), or None while uniform."""
+        if NativeStateBelief.opponent_scorer is None:
+            return None
+        return self._native.weights()
 
     @classmethod
     def _check_deadline(cls):
@@ -432,7 +458,7 @@ class NativeStateBelief:
         """One transition; on the memory cap, advance a uniform random subset
         of parents sized (from a probe) so its successors fill the cap.
         Returns (native or 'empty', sampled)."""
-        result = self._native.advance(view, own_action)
+        result = _advance_scored(self._native, view, own_action)
         if result != 'limit':
             return result, False
         if os.environ.get('OBSCURO_BELIEF_SAMPLE') != '1':  # the arena opts in
@@ -445,7 +471,7 @@ class NativeStateBelief:
         while result == 'limit':
             if keep < 1:
                 raise ResourceLimit('State cap too small to advance even one sampled parent')
-            result = self._native.subsample(rng.sample(range(n), keep)).advance(view, own_action)
+            result = _advance_scored(self._native.subsample(rng.sample(range(n), keep)), view, own_action)
             keep //= 2
         return result, True
 
@@ -463,7 +489,7 @@ class NativeStateBelief:
             current = native.subsample(part)
             for view, action in trail:
                 NativeStateBelief._check_deadline()
-                current = current.advance(view, action)
+                current = _advance_scored(current, view, action)
                 if current in ('limit', 'empty'):
                     break
             if current == 'limit':

@@ -1,0 +1,121 @@
+# Opponent model training: decision log
+
+Running record of how the opponent model is built and why. Newest decisions are
+appended at the end of each section; nothing is deleted, superseded entries say
+so. Code: `opponent_model/` (dataset, model, train, tests).
+
+## Goal
+
+Weight every board in our belief by how likely the opponent's actual moves were
+on it: w(board) ← w(board) · π(opponent move | board). The search already uses
+the weights: fresh root sampling draws 64 of its 128 roots by weight, and the KL
+root gadget uses them as its prior p (`docs/obscuro_fresh_roots_kl.md`). A belief
+switches this on by exposing per-state `weights`.
+
+Motivation: another team's oracle test showed a better belief is worth far more
+than compute (+120 to +300 Elo vs +22 for 2× think time). We are not copying
+their design; their deck is evidence, and decisions below say where we differ.
+
+## Decisions
+
+### 2026-12-07: data
+
+- **Source:** arena replays from `download_games.py --min-elo 1700 --require
+  either` (games where at least one side is rated ≥ 1700). `--require either`
+  was added because the script only kept games where both sides qualified.
+- **Which moves are examples:** only moves by a mover rated ≥ 1700. We only
+  train this model for strong opponents; a weak side's moves in a qualifying
+  game are dropped. Ratings are the leaderboard snapshot at download time, not
+  at game time.
+- **Input window: the mover's last 8 decisions, not the whole game.** Fixed,
+  small input; recent views carry most of what drives the next move; the cost
+  matters because the model runs on many belief boards per move.
+- **Mover's information only, never the true board.** Each row is the mover's
+  own observation before a decision, plus the moves it made. This is what makes
+  π(move | board) computable for a hypothesised board: rebuild what the
+  opponent would have seen on it.
+- **Legal mask from the true board** (referee pseudo-legal moves). The mover's
+  legal set is determined by its own view, so it is available at inference too.
+- **Target:** from·64 + to (4,096 classes); promotions share their from/to
+  class.
+- **Black mirrored to look like White** (ranks reversed, colours swapped), so
+  one model serves both colours without learning everything twice.
+- **Replays are replayed and checked** against every recorded board; a bad
+  replay is skipped and listed rather than producing wrong legal masks.
+- **Cache:** the parsed dataset is saved to `.npz` (`cache=`), recording its
+  Elo cutoff and mirroring; a mismatched cache raises. Standing rule in
+  `AGENTS.md`: every real run uses it.
+- **Opponent identity features: not for now.** Their deck gains from per-team
+  experts, but a general model transfers well to new versions and strong teams
+  barely change. Revisit after the general model works.
+
+### 2026-12-07: evaluation
+
+Three levels, in order:
+1. **Log-loss on held-out games** (nats per move), with the uniform-over-legal
+   baseline and top-1/top-5 accuracy alongside. Split is **random by game**
+   (90/5/5): not by move, because moves within a game are correlated; not by
+   date, since we don't expect much drift.
+2. **Belief test:** replay held-out games with the real belief, where the true
+   board is known; measure the true board's weight share and how often it is
+   among the 128 boards searched, against a uniform belief.
+3. **Arena:** real games at tournament conditions (AGENTS.md benchmarking rule).
+
+### 2026-12-07: architecture
+
+- **Transformer, not CNN.** Fog-of-war needs board-wide inference (a piece
+  vanishing on one wing says something about the other); attention links any
+  two squares in one layer where a CNN needs depth. The output is a from→to
+  pair, which a per-square embedding and a bilinear head fit naturally. Leela
+  Chess Zero moved from residual CNNs to transformers and got stronger at equal
+  compute. A CNN would be faster per parameter on CPU; speed is deferred (can
+  distill or quantize later; LoRA helps fine-tuning, not inference speed).
+- **Compact tokens: 64 square tokens, not 8 × 64.** Each square's token sums an
+  embedding of its state in each of the 8 views (one table per time slot),
+  flags for being the origin/destination of each earlier own move, flags for
+  being a legal origin/destination now, and a square embedding. 8× fewer tokens
+  than one per (turn, square), so attention is ~64× cheaper.
+- **10 layers, d = 256, 8 heads, MLP ×4** as the starting point (Jesus: deeper
+  than their 8). Depth and width are flags; sweep 6/10/14 once real data is in.
+- **Smolgen attention bias (Leela).** Each layer adds a per-head 64×64 bias to
+  attention, generated from the position: tokens → 32 features per square →
+  flattened → 256-d summary → per-head 256-d → one 256→4,096 map shared by all
+  layers (as in Leela), zero-initialised so training starts from plain
+  attention. Reason: board geometry (diagonals, files, knight jumps) and its
+  position-dependent relevance do not have to be relearned from embeddings;
+  Leela reports smolgen worth more than extra depth. `--pair-bias static`
+  (fixed table) and `none` are kept for ablation.
+- **Head:** logit(from, to) = ⟨q(from), k(to)⟩ / √d, masked to legal moves.
+
+### 2026-12-07: training
+
+- **Loss:** cross-entropy of the played move over legal moves only. This is
+  exactly the π(move | board) the belief multiplies by.
+- **Calibration:** after training, a temperature is fitted on validation
+  (golden-section on log T) and stored in the checkpoint. Calibration matters
+  more than accuracy here, because the weights multiply across many moves.
+- **Uniform floor at inference:** π = (1 − ε)·softmax + ε/|legal|
+  (`move_log_probs`), so one surprising move cannot zero out the true board.
+  ε is to be tuned on the belief test.
+- **Optimizer:** Muon for the 2-D weight matrices in the transformer blocks and
+  the q/k head; AdamW for embeddings, norms, flag projection, pair biases and
+  smolgen's shared output map. Muon's `match_rms_adamw` scaling so one learning
+  rate schedule serves both. Linear warmup, cosine decay, gradient clipping at 1,
+  bf16 autocast on CUDA. Best checkpoint by validation log-loss.
+- **Run command:**
+  `python -m opponent_model.train --data game_data_1700 --cache out/cache/opponent_<snapshot>_elo1700.npz --out out/opponent/<run>`
+
+## Results
+
+None yet: waiting for the ≥ 1700 download. The pipeline was smoke-tested on 7
+local games (it trains, evaluates, fits a temperature and writes
+`result.json`; numbers from 7 games are meaningless).
+
+## Open questions
+
+- Is the window of 8 right? Try 4 / 8 / 16 once data is in.
+- How much do beliefs collapse when grouped by the opponent's view history
+  (the model only needs one evaluation per distinct view)? Measure on replays.
+- ε for the floor and how to update weights when the opponent's move is only
+  partly observed (we see its effects, not the move itself): sum π over the
+  opponent moves consistent with what we observed.

@@ -117,7 +117,8 @@ def main(argv=None):
     p.add_argument("--dropout", type=float, default=0.0)
     p.add_argument("--pair-bias", choices=("smolgen", "static", "none"), default="smolgen",
                    help="square-pair attention bias (default: Leela's smolgen)")
-    p.add_argument("--split", type=float, nargs=3, default=(0.9, 0.05, 0.05))
+    p.add_argument("--split", type=float, nargs=3, default=(0.98, 0.01, 0.01),
+                   help="train/val/test fractions by game; 1%% of the full download is ~137k decisions")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--epochs", type=float, default=2,
                    help="passes over the training split (2 for the full >= 1700 download)")
@@ -126,7 +127,8 @@ def main(argv=None):
                         "~6.1 GB at 512 (measured); bf16 roughly halves activations. On a Mac that "
                         "memory is shared with system RAM")
     p.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto",
-                   help="autocast dtype for the forward pass; auto = bf16 on cuda/mps, fp32 on cpu. "
+                   help="autocast dtype for the forward pass; auto = fp16 (with loss scaling) on mps, "
+                        "bf16 on cuda, fp32 on cpu. "
                         "Weights and optimizer state stay fp32")
     p.add_argument("--muon-lr", type=float, default=0.01)
     p.add_argument("--adam-lr", type=float, default=1.5e-4)
@@ -193,7 +195,7 @@ def main(argv=None):
 
     precision = args.precision
     if precision == "auto":
-        precision = "bf16" if device.type in ("cuda", "mps") else "fp32"
+        precision = {"mps": "fp16", "cuda": "bf16"}.get(device.type, "fp32")
     if precision == "fp32":
         autocast = torch.autocast("cpu", enabled=False)
     else:
@@ -207,6 +209,13 @@ def main(argv=None):
                uniform=torch.zeros((), device=device), gnorm=torch.zeros((), device=device), n=0)
     bar = tqdm(total=steps, desc="train", unit="step", dynamic_ncols=True, smoothing=0.05)
     last_t, last_step = time.time(), 0
+
+    def gpu_gb():
+        if device.type == "mps":
+            return f"{torch.mps.driver_allocated_memory() / 2**30:.1f}G"
+        if device.type == "cuda":
+            return f"{torch.cuda.max_memory_allocated() / 2**30:.1f}G"
+        return "-"
 
     def emit(row):
         line = (f"[{row['kind']} step {row['step']}] val nll {row['val_nll']:.4f} "
@@ -254,6 +263,7 @@ def main(argv=None):
                 bar.set_postfix(loss=f"{train_loss:.3f}", uni=f"{run['uniform'].item() / n:.2f}",
                                 top1=f"{run['top1'].item() / n:.3f}", gnorm=f"{run['gnorm'].item() / n:.2f}",
                                 lr=f"{optimizers[0].param_groups[0]['lr']:.2e}", ex_s=f"{rate:.0f}",
+                                pass_=f"{step / max(len(train_loader), 1):.2f}", gpu=gpu_gb(),
                                 refresh=False)
                 bar.update(step - bar.n)
                 for k in ("loss", "top1", "uniform", "gnorm"):

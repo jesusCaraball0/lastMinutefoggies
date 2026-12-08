@@ -222,10 +222,15 @@ Three levels, in order:
   forward + backward; 150 ex/s ≈ 1.2 TFLOP/s, near what the MacBook GPU
   sustains in fp32. The GPU is busy, not starved for data.
 - **Mixed precision on Macs:** autocast used to be CUDA-only. `--precision
-  auto` (default) now uses bf16 on cuda and mps, fp32 on CPU; `fp16` (with a
-  GradScaler) and `fp32` are available. Weights and optimizer state stay
-  fp32, and the loss is computed in fp32. Expected 1.5–2x on Apple GPUs; not
-  yet measured on MPS. If the loss misbehaves, rerun with `--precision fp32`.
+  auto` (default) now uses fp16 with loss scaling on mps, bf16 on cuda, fp32
+  on CPU. Weights and optimizer state stay fp32, and the loss is computed in
+  fp32. Measured on the MacBook (M4): fp16 at batch 256 ran **374 examples/s**
+  vs ~210 for fp32 at batch 128 (~1.8x), 3.3 GB on the GPU, loss 3.33 → 2.86
+  in 100 steps, loss scale steady, no NaNs. If the loss misbehaves, rerun with
+  `--precision fp32`.
+- Run length: 2 passes over ~13.4M training decisions at 374 ex/s ≈ 20 h on
+  an M4; the progress bar's ETA gives the real number on the mini. Use
+  `--max-minutes` to cap it.
 - **Default batch 256** (fits easily in ~17 GB, 70% of the mini's 24 GB).
   Learning rates stay at the lr01 values tuned at batch 128; batch 512 also
   fits but is untested.
@@ -236,8 +241,8 @@ Three levels, in order:
   2000 steps (checkpoint selection). All rows go to metrics.jsonl with
   `kind` = quick or full. Validation, temperature fit and test have their own
   bars.
-- Suggested split for the full data: `--split 0.98 0.01 0.01` (~137k val and
-  test decisions each; a full check takes ~2 min instead of ~10).
+- **Default split is now 0.98 / 0.01 / 0.01** (~137k val and test decisions
+  each on the full data; a full check takes ~2 min instead of ~10 at 5%).
 
 ## Results
 

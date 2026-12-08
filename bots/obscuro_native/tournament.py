@@ -52,6 +52,7 @@ if _MISTY.is_dir():
 import chess
 
 from starters.shared.moves import OBSERVATION_CHARACTERS, ObservationTracker, candidates
+from analysis.obscuro_root_sampling import add_root_arguments, session_root_kwargs
 
 NATIVE_BELIEF_BYTES_PER_STATE = 1150
 PIECE_VALUE = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 100}
@@ -138,6 +139,7 @@ def main(argv=None):
     p.add_argument('--search-seconds', type=float, default=5.0)
     p.add_argument('--workers', type=int, choices=(1, 3), default=3)
     p.add_argument('--min-roots', type=int, default=256)
+    add_root_arguments(p)
     p.add_argument('--belief-memory-gb', type=float, default=0.5,
                    help='belief state cap at 1,150 B/state; a step peaks near 2.5 KB/state')
     p.add_argument('--max-nodes', type=int, default=1500000)
@@ -198,8 +200,11 @@ def main(argv=None):
         belief = NativeStateBelief.initial(side, max_states=max_states)
         evaluator = ChessEvaluator(args.stockfish, network=args.network)
         session = IncrementalChessSession(evaluator=evaluator, max_nodes=args.max_nodes, seed=seed,
-                                          min_roots=args.min_roots, workers=args.workers)
+                                          min_roots=args.min_roots, workers=args.workers,
+                                          **session_root_kwargs(args))
         record(kind='identity', profile='obscuro-tournament', seed=seed, workers=args.workers,
+               root_sampling=args.root_sampling, fresh=(args.fresh_weighted, args.fresh_uniform),
+               root_gadget=args.root_gadget, kl_lambda=args.kl_lambda,
                max_states=max_states, max_nodes=args.max_nodes, search_seconds=args.search_seconds,
                evaluator=evaluator.identity(), python=sys.version.split()[0],
                rayon=os.environ.get('RAYON_NUM_THREADS'))

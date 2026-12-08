@@ -26,6 +26,7 @@ from analysis.obscuro_partial import (PartialBlueprint, PrefixReach, evaluate_pa
                                       partial_retained_root_groups)
 from analysis.obscuro_resolve import SharedContinuation, RootGroup, new_root_alternate_us, resolve_distribution
 from analysis.obscuro_reuse import Reach, freeze_blueprint
+from analysis.obscuro_root_sampling import FreshRootConfig, sample_fresh_roots, scaled_reaches
 from analysis.obscuro_state_belief import course_state_key
 
 
@@ -133,13 +134,44 @@ def carry_root_specs_reference(rows_by_group):
     return None, groups, specs
 
 
+ROOT_SAMPLING = ('carry', 'fresh')
+ROOT_GADGETS = ('resolve-maxmargin', 'kl')
+
+
+def _kl_summary(kl, weights):
+    """Telemetry: how far the opponent moved the root distribution from p."""
+    import math
+    lam, prior = kl
+    divergence = sum(q*math.log(q/p) for q, p in zip(weights, prior) if q > 0 and p > 0)
+    return dict(lam=lam, roots=len(prior), kl_nats=divergence,
+                max_q=max(weights, default=0.0),
+                effective_roots=1/sum(q*q for q in weights) if weights else 0.0)
+
+
 class IncrementalChessSession:
-    def __init__(self, *, evaluator, max_nodes=10000, k=2, seed=0, min_roots=256, workers=1):
+    """root_sampling: 'carry' is the paper's C.1 (retained subtree topped up to
+    min_roots uniform states); 'fresh' draws ``fresh`` (FreshRootConfig) new
+    states every decision and inherits no root from the previous search.
+    root_gadget: 'resolve-maxmargin' is the paper's root; 'kl' is the KL soft
+    gadget max_σ min_q E_q[v_J(σ)] + λ·KL(q‖p) with λ = kl_lambda (native
+    tree only). The defaults are the paper's."""
+    def __init__(self, *, evaluator, max_nodes=10000, k=2, seed=0, min_roots=256, workers=1,
+                 root_sampling='carry', fresh=None, root_gadget='resolve-maxmargin', kl_lambda=0.15):
         if (not callable(evaluator) or type(max_nodes) is not int or max_nodes < 2
                 or type(k) is not int or k < 1 or type(seed) is not int
                 or type(min_roots) is not int or min_roots < 1
                 or type(workers) is not int or workers not in (1, 3)):
             raise ValueError('Explicit evaluator and positive search bounds required')
+        if root_sampling not in ROOT_SAMPLING or root_gadget not in ROOT_GADGETS:
+            raise ValueError('Unknown root sampling %r or root gadget %r' % (root_sampling, root_gadget))
+        if root_gadget == 'kl' and not (isinstance(kl_lambda, (int, float)) and 0 < kl_lambda < float('inf')):
+            raise ValueError('KL gadget lambda must be positive and finite')
+        self.root_sampling, self.root_gadget = root_sampling, root_gadget
+        self.fresh = fresh if fresh is not None else FreshRootConfig()
+        if not isinstance(self.fresh, FreshRootConfig):
+            raise ValueError('fresh must be a FreshRootConfig')
+        self.kl_lambda = float(kl_lambda)
+        self._priors = {}
         self.evaluator, self.max_nodes, self.k = evaluator, max_nodes, k
         self.seed, self.min_roots = seed, min_roots
         self.saved, self.records, self.previous_value = None, {}, None
@@ -159,7 +191,7 @@ class IncrementalChessSession:
         groups, current = [], []
         self.retention_reset = None
         try:
-            if old is not None:
+            if old is not None and self.root_sampling == 'carry':
                 nodes, evidence, policies, boundary, records, groups, current = self._retain(old, belief)
         except UndefinedBlueprintValue as error:
             # The opponent reached an infoset our previous profile gave zero
@@ -200,7 +232,12 @@ class IncrementalChessSession:
         # P is the exact set of possible COURSE STATES. Several historical paths
         # can reach one state; newly sampled perfect-information roots need one
         # representative. Retained histories are never deduplicated or capped.
-        if hasattr(belief, 'sample_roots'):  # one representative per key already
+        reaches = None
+        if self.root_sampling == 'fresh':
+            possible = getattr(belief, 'size', None) or len(belief.histories)
+            sampled, priors = sample_fresh_roots(belief, rng, self.fresh)
+            reaches = scaled_reaches(priors)
+        elif hasattr(belief, 'sample_roots'):  # one representative per key already
             possible = belief.size
             need = max(0, min(self.min_roots, possible)-len(current))
             sampled = belief.sample_roots(rng, need, [records[h] for h in current])
@@ -217,7 +254,8 @@ class IncrementalChessSession:
             possible = len(pool)
             need = max(0, min(self.min_roots, possible)-len(current))
             sampled = rng.sample(candidates, min(need, len(candidates)))
-        for original in sampled:
+        self._priors = {}
+        for i, original in enumerate(sampled):
             record = _singleton(original) if old is not None or original.history != "start" else original
             _validate_history(record, belief.perspective)
             h = record.history
@@ -231,8 +269,10 @@ class IncrementalChessSession:
             evidence[h], boundary[h], records[h] = record.private, 0, record
             current.append(h)
             alternate = new_root_alternate_us(value, self.previous_value if old is not None else initial_value)
+            if reaches is not None:
+                self._priors[info[1]] = priors[i]
             groups.append(RootGroup(info[1], (h,), ((h, Fraction(1)),), alternate,
-                Fraction(1), ('C.1 new singleton: leaf/previous-search expectation minimum' if old is not None
+                Fraction(1) if reaches is None else Fraction(reaches[i]), ('C.1 new singleton: leaf/previous-search expectation minimum' if old is not None
                               else 'initial one-leaf public-start blueprint: leaf/start-evaluation minimum')))
         if not current:
             raise ValueError('No current roots were retained or sampled')
@@ -272,6 +312,8 @@ class IncrementalChessSession:
         built in Python; replays it only for OBSCURO_NATIVE_AUDIT=1."""
         from analysis.obscuro_native_tree import build_tree, apply_log, sync_roots
         tree, hist = build_tree(native, perspective, random.Random(native.seed+7919))
+        if not tree.plain:
+            self._apply_gadget(tree, dict(zip(tree.group_keys(), tree.root_weights())))
         status = self._run_tree(tree, native.engine, None if root is None else root[1], started, budget,
                                 iterations, timed, None if root is None else root[0])
         replay = time.monotonic()
@@ -282,6 +324,16 @@ class IncrementalChessSession:
         status['replay_seconds'] = time.monotonic()-replay
         self._tree, self._last_engine, self._last_hist = tree, native.engine, hist
         return status, bool(status['node_limit'])
+
+    def _apply_gadget(self, tree, resolve_prior):
+        """Switch the tree's root to the KL gadget when configured. Its prior
+        p(J) is the fresh sample's belief prior, else (carried groups) the
+        C.3 resolve distribution the paper's gadget weights roots by."""
+        if self.root_gadget != 'kl':
+            return
+        keys = tree.group_keys()
+        prior = [self._priors[k] if k in self._priors else resolve_prior[k] for k in keys]
+        tree.set_kl_gadget(self.kl_lambda, prior)
 
     def _run_tree(self, tree, engine, labels, started, budget, iterations, timed, iset):
         from analysis.obscuro_workers import GrowingWorkerError
@@ -338,13 +390,20 @@ class IncrementalChessSession:
             trace = dict(mode=mode, proposal=move, committed=move,
                          policy={a: str(p) for a, p in current.items()})
         else:
-            pmax = max(_simplex(('exit', 'play'), (1-float(e), float(e)))['play'] for e in enters)
-            mode = 'maxmargin' if pmax == 0 else 'resolve' if pmax == 1 else 'blend'
+            kl = tree.kl_gadget()
+            if kl is not None:
+                # The KL root has no exit option: purify like Resolve (top action).
+                pmax, mode = Fraction(1), 'kl'
+            else:
+                pmax = max(_simplex(('exit', 'play'), (1-float(e), float(e)))['play'] for e in enters)
+                mode = 'maxmargin' if pmax == 0 else 'resolve' if pmax == 1 else 'blend'
             post, stable, top, kept, play, legal, move = purify(
                 current, set(labels), timed, Fraction(str(budget_seconds)), pmax == 0, legal_actions, seed)
             trace = dict(mode=mode, proposal=move, committed=move, pmax=str(pmax), top=top,
                          stable=sorted(stable), play={a: str(p) for a, p in play.items()},
                          policy={a: str(p) for a, p in current.items()}, iterations=len(timed))
+            if kl is not None:
+                trace.update(kl_gadget=_kl_summary(kl, tree.root_weights()))
         value = Fraction(value)
         self.saved, self.records, self.previous_value = None, {}, value
         self._carry = (tree, engine) if os.environ.get('OBSCURO_NATIVE_CARRY', '1') != '0' else None
@@ -358,6 +417,7 @@ class IncrementalChessSession:
             post_search_seconds=(time.monotonic_ns()-started)/10**9-loop_seconds,
             retained_nodes=retained, retained_acting_infosets=None,
             retention_reset=self.retention_reset,
+            root_sampling=self.root_sampling, root_gadget=self.root_gadget,
             initial_frontier_roots=None, initial_current_roots=None,
             acting_infosets=acting, max_frontier_depth=max_depth, mean_leaf_frontier_depth=mean_depth,
             search_resource_limited=resource_limited, workers=self.workers, worker_status=worker_status,
@@ -383,7 +443,11 @@ class IncrementalChessSession:
         reset = None
         marks = [('start', time.monotonic())]
         try:
-            current, active, rows_by_group, _ = old_tree.retain(old_engine, our, self.k, False)
+            if self.root_sampling == 'fresh':
+                # Nothing inherited: no retained subtree, only fresh roots.
+                current, rows_by_group = [], []
+            else:
+                current, active, rows_by_group, _ = old_tree.retain(old_engine, our, self.k, False)
             marks.append(('retain', time.monotonic()))
         except ValueError as error:
             # Incomplete old opponent group: like a zero-reach failure, keep the
@@ -412,13 +476,19 @@ class IncrementalChessSession:
         marks.append(('records', time.monotonic()))
         covered = belief.represented_count(represented)
         marks.append(('covered', time.monotonic()))
-        need = max(0, min(self.min_roots, possible)-covered)
-        sampled = belief.sample_roots(rng, need, represented)
+        self._priors = {}
+        if self.root_sampling == 'fresh':
+            sampled, priors = sample_fresh_roots(belief, rng, self.fresh)
+            new_reaches = [_dyadic(r) for r in scaled_reaches(priors)]
+        else:
+            need = max(0, min(self.min_roots, possible)-covered)
+            sampled = belief.sample_roots(rng, need, represented)
+            priors, new_reaches = None, [(1, 0)]*len(sampled)
         marks.append(('sample', time.monotonic()))
         self._coverage = dict(retained_histories=len(current), retained_records=len(represented),
                               covered_states=covered)
         new_roots, new_infos = [], []
-        for original in sampled:
+        for i, original in enumerate(sampled):
             record = _singleton(original)
             value = Fraction(self.evaluator(record.board(), perspective))
             if not -1 <= value <= 1:
@@ -426,6 +496,8 @@ class IncrementalChessSession:
             info = tuple(_infoset(p, record.private[p]) for p in (0, 1))
             alternate = new_root_alternate_us(value, self.previous_value)
             new_infos.append(info[1])
+            if priors is not None:
+                self._priors[info[1]] = priors[i]
             new_roots.append((record.fen, list(record.positions),
                               [(e.kind, e.value) for e in record.private[0].events],
                               [(e.kind, e.value) for e in record.private[1].events],
@@ -436,7 +508,7 @@ class IncrementalChessSession:
             raise ValueError('Root infosets must be nonempty and unique')
         marks.append(('new_roots', time.monotonic()))
         # C.3 resolve distribution: retained reaches, 1 for each new singleton.
-        alphas = resolve_alphas([g[3] for g in carried]+[(1, 0)]*len(new_roots))
+        alphas = resolve_alphas([g[3] for g in carried]+new_reaches)
         marks.append(('resolve', time.monotonic()))
         retained_specs = [(info, chance, alternate, a) for (info, chance, alternate, _), a in zip(carried, alphas)]
         new_specs = [spec+(a,) for spec, a in zip(new_roots, alphas[len(carried):])]
@@ -447,6 +519,8 @@ class IncrementalChessSession:
         tree = old_tree.next_turn(old_engine, engine, retained_specs, new_specs, perspective,
                                   self.max_nodes, list(select[:624]), select[624])
         retained = tree.node_count-len(new_specs)
+        self._apply_gadget(tree, dict([(g[0], a) for g, a in zip(retained_specs, alphas)]
+                                      + [(spec[6], spec[-1]) for spec in new_specs]))
         marks.append(('next_turn', time.monotonic()))
         del old_tree, old_engine
         marks.append(('free_old', time.monotonic()))
@@ -527,6 +601,9 @@ class IncrementalChessSession:
                 deadline=started/10**9+float(budget_seconds), budget_seconds=budget_seconds,
                 max_iterations=max(iterations*100, 1000),
                 solver_owned=os.environ.get('OBSCURO_SHARED_LOCK_WORKERS') != '1')
+        if self.root_gadget == 'kl' and shared is not None and not (
+                use_tree and os.environ.get('OBSCURO_NATIVE_AUDIT') != '1'):
+            raise ValueError('The KL root gadget is implemented in the native tree only')
         joined = False
         root_key = (0, info)
         phases['setup'] = time.monotonic()-phase_started

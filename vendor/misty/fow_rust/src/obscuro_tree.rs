@@ -10,7 +10,8 @@
 //! * publication = `publish_expansion` (infoset interning order, action-set
 //!   consistency, smart regret seed on first expansion of an infoset);
 //! * `step` = Figure 10 iteration (New marking per player, frozen PCFR+ pass,
-//!   checked pass every 64th iteration, root Resolve/Maxmargin PRM+);
+//!   checked pass every 64th iteration, root Resolve/Maxmargin PRM+, or the
+//!   KL soft gadget when `set_kl_gadget` is called);
 //! * `select` = C.4 expansion selection, using CPython's Mersenne Twister
 //!   draws so a deterministic test can compare it with the Python search.
 //!
@@ -425,6 +426,38 @@ impl RootRms {
             self.mm_r[i] = (self.mm_r[i] + self.mm_last[i]).max(0.0);
         }
         Ok(())
+    }
+}
+
+/// KL soft root gadget: the opponent picks the root infoset distribution q
+/// to minimise our value, paying lambda per nat of KL(q || prior):
+///     max_sigma min_q  E_q[v_J(sigma)] + lambda * KL(q || p).
+/// For fixed sigma the inner minimum is the closed form
+///     q(J) ∝ p(J) * exp(-(v_J - v_min) / lambda)
+/// with v_J our value at J. lambda -> 0 is a free choice (Resolve/Maxmargin
+/// limit), lambda -> infinity is plain expectation under p.
+struct KlGadget {
+    lambda: f64,
+    prior: Vec<f64>,
+}
+
+impl KlGadget {
+    /// q from the opponent's per-root values (the opponent pass returns the
+    /// opponent's utility, so v_J(us) = -opp[J] and the opponent's softmax
+    /// favours its highest values). Before the first iteration: the prior.
+    fn weights(&self, opp: &[f64]) -> Vec<f64> {
+        if opp.len() != self.prior.len() || opp.iter().any(|v| !v.is_finite()) {
+            return self.prior.clone();
+        }
+        let top = opp.iter().zip(&self.prior).filter(|(_, &p)| p > 0.0)
+            .map(|(&v, _)| v).fold(f64::NEG_INFINITY, f64::max);
+        if !top.is_finite() {
+            return self.prior.clone();
+        }
+        let w: Vec<f64> = opp.iter().zip(&self.prior)
+            .map(|(&v, &p)| if p > 0.0 { p * ((v - top) / self.lambda).exp() } else { 0.0 }).collect();
+        let total = np_sum(&w);
+        if total > 0.0 { w.iter().map(|x| x / total).collect() } else { self.prior.clone() }
     }
 }
 
@@ -908,6 +941,8 @@ struct TreeState {
     plain_weights: Vec<f64>,
     groups: Vec<Group>,
     rms: RootRms,
+    /// Some: the KL soft gadget replaces Resolve/Maxmargin at the root.
+    kl: Option<KlGadget>,
     root_stats: Stats,
     stats: FxHashMap<u32, Stats>,
     last_margins: Vec<f64>,
@@ -1075,6 +1110,9 @@ impl TreeState {
         if self.plain {
             return self.plain_weights.clone();
         }
+        if let Some(kl) = &self.kl {
+            return kl.weights(&self.last_values);
+        }
         let enter = self.rms.enter();
         let mm = self.rms.maxmargin();
         let pmax = enter.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -1228,7 +1266,13 @@ impl TreeState {
     }
 
     fn finish_step(&mut self, values: Vec<f64>) -> PyResult<()> {
-        if !self.plain {
+        if !self.plain && self.kl.is_some() {
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(PyValueError::new_err("Finite utility per root action required"));
+            }
+            // Root selection (C.4) for the opponent reads its per-root values.
+            self.last_margins = values.clone();
+        } else if !self.plain {
             let margins: Vec<f64> = values.iter().zip(&self.groups).map(|(v, g)| v + g.alternate).collect();
             self.rms.update(&margins).map_err(PyValueError::new_err)?;
             self.last_margins = margins;
@@ -1632,6 +1676,7 @@ impl TreeState {
             labels: FxHashMap::default(), frontier: Vec::new(), roots: Vec::new(), plain: false,
             plain_weights: Vec::new(), groups: Vec::new(),
             rms: RootRms { r: Vec::new(), last: Vec::new(), mm_r: Vec::new(), mm_last: Vec::new() },
+            kl: None,
             root_stats: Stats::new(0), stats: FxHashMap::default(), last_margins: Vec::new(),
             last_values: Vec::new(), iteration: 0, revision: 0, perspective, max_nodes, rng,
             log: Vec::new(), log_cursor: 0, info: InfoTable::default(),
@@ -2123,6 +2168,7 @@ impl ObscuroTree {
                 mm_r,
                 mm_last,
             },
+            kl: None,
             root_stats: Stats::new(n_groups),
             stats: FxHashMap::default(),
             last_margins,
@@ -2223,6 +2269,32 @@ impl ObscuroTree {
 
     fn root_weights(&self) -> Vec<f64> {
         self.st.root_weights()
+    }
+
+    /// Replace the Resolve/Maxmargin root with the KL soft gadget: `prior` is
+    /// p(J) in `group_keys()` order (normalised here), `lambda` > 0 the price
+    /// per nat. Call before searching; the tree keeps it for its lifetime.
+    fn set_kl_gadget(&mut self, lambda: f64, prior: Vec<f64>) -> PyResult<()> {
+        if self.st.plain {
+            return Err(PyValueError::new_err("a plain (initial-game) tree has no root gadget"));
+        }
+        if !(lambda.is_finite() && lambda > 0.0) {
+            return Err(PyValueError::new_err("KL gadget lambda must be positive and finite"));
+        }
+        if prior.len() != self.st.groups.len() || prior.iter().any(|p| !p.is_finite() || *p < 0.0) {
+            return Err(PyValueError::new_err("KL prior must give a nonnegative weight per root group"));
+        }
+        let total = np_sum(&prior);
+        if total <= 0.0 {
+            return Err(PyValueError::new_err("KL prior needs positive mass"));
+        }
+        self.st.kl = Some(KlGadget { lambda, prior: prior.iter().map(|p| p / total).collect() });
+        Ok(())
+    }
+
+    /// (lambda, normalised prior) when the KL gadget is active.
+    fn kl_gadget(&self) -> Option<(f64, Vec<f64>)> {
+        self.st.kl.as_ref().map(|k| (k.lambda, k.prior.clone()))
     }
 
     fn rng_state(&self) -> (Vec<u32>, usize) {

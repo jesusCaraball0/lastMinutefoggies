@@ -22,6 +22,7 @@ from analysis.obscuro_state_belief import ExactStateBelief, NativeStateBelief
 from analysis.obscuro_chess_eval import ChessEvaluator
 from analysis.obscuro_live import NativeChessSession
 from analysis.obscuro_incremental_live import IncrementalChessSession
+from analysis.obscuro_root_sampling import add_root_arguments, session_root_kwargs
 from starters.shared.moves import OBSERVATION_CHARACTERS, ObservationTracker, candidates
 import chess
 
@@ -37,6 +38,7 @@ def main(argv=None):
     p.add_argument('--horizon', type=int, default=2)
     p.add_argument('--search-mode', choices=('incremental', 'layered'), default='incremental')
     p.add_argument('--min-roots', type=int, default=256)
+    add_root_arguments(p)
     p.add_argument('--iterations', type=int, default=10000000)
     p.add_argument('--search-seconds', type=float, default=5.0)
     p.add_argument('--workers', type=int, choices=(1, 3), default=3)
@@ -71,7 +73,8 @@ def main(argv=None):
     tracker = ObservationTracker(side)
     evaluator = ChessEvaluator(args.stockfish, fallback=args.evaluator_fallback)
     session = (IncrementalChessSession(evaluator=evaluator, max_nodes=args.max_nodes,
-                                      seed=args.seed, min_roots=args.min_roots, workers=args.workers)
+                                      seed=args.seed, min_roots=args.min_roots, workers=args.workers,
+                                      **session_root_kwargs(args))
                if args.search_mode == 'incremental' else
                NativeChessSession(evaluator=evaluator, horizon=args.horizon,
                                   max_nodes=args.max_nodes, seed=args.seed))

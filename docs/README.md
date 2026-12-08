@@ -11,6 +11,7 @@
 | [Obscuro fixture specification](obscuro_fixtures.md) | Independent expected cases for the oracle and later integration checks |
 | [Obscuro P2 reference](obscuro_p2.md) | Implemented KLUSS continuation/supplementation reference, 52 P1/P2 tests and remaining native-integration limits |
 | [Obscuro stage ledger](obscuro_stage_progress.md) | Gated P3 onward implementation, recursive reviews and remaining native/strength gates |
+| [Fresh roots and KL gadget](obscuro_fresh_roots_kl.md) | Optional fresh 64+64 root sampling and KL soft root gadget (flags, math, tests) |
 | [Wide AdamW](WIDE_ADAMW.md) | Isolated wide PPO optimizer comparison |
 | [Thirteen-policy PSRO](PSRO_THIRTEEN_5000.md) | Prepared population, submission and recovery |
 

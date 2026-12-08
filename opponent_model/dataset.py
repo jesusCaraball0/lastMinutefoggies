@@ -133,7 +133,9 @@ class OpponentMoveDataset:
 
     Decisions are stored once per game and side; a window is sliced per item,
     so memory is ~70 bytes per decision plus its legal moves. ``cache``: a
-    .npz path to save to / load from (keyed by nothing: use one per setting).
+    .npz path to save to / load from. It records min_elo, flip and the game
+    count; loading a cache built with other settings raises (the window is
+    applied per item, so one cache serves every window).
     """
 
     def __init__(self, paths, *, window=WINDOW, min_elo=1700, flip=True, cache=None,
@@ -142,12 +144,15 @@ class OpponentMoveDataset:
             raise ValueError("window must be a positive integer")
         self.window, self.min_elo, self.flip = window, min_elo, flip
         self.skipped = []
+        settings = dict(min_elo=-1.0 if min_elo is None else float(min_elo), flip=bool(flip))
         if cache is not None and Path(cache).exists():
-            self.data = _load(cache)
+            self.data, stored = _load(cache)
+            if stored != settings:
+                raise ValueError('Cache %s was built with %s, not %s' % (cache, stored, settings))
             return
         self.data = self._build(sorted(map(Path, paths)), skip_bad, progress)
         if cache is not None:
-            _save(cache, self.data)
+            _save(cache, self.data, settings)
 
     def _build(self, paths, skip_bad, progress):
         views, moves, plies, elo, start, legal, legal_at, games = [], [], [], [], [], [], [0], []
@@ -227,13 +232,14 @@ def split_by_game(dataset, fractions=(0.9, 0.05, 0.05), seed=0):
     return [Subset(dataset, dataset.indices_for_games(games[a:b])) for a, b in zip(bounds, bounds[1:])]
 
 
-def _save(path, d):
+def _save(path, d, settings):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, views=d.views, moves=d.moves, plies=d.plies, elo=d.elo, start=d.start,
+    np.savez_compressed(path, min_elo=settings['min_elo'], flip=settings['flip'], views=d.views, moves=d.moves, plies=d.plies, elo=d.elo, start=d.start,
                         legal=d.legal, legal_at=d.legal_at, games=np.asarray(d.games))
 
 
 def _load(path):
     z = np.load(path, allow_pickle=False)
+    settings = dict(min_elo=float(z["min_elo"]), flip=bool(z["flip"]))
     return _Flat(z["views"], z["moves"], z["plies"], z["elo"], z["start"], z["legal"], z["legal_at"],
-                 [str(g) for g in z["games"]])
+                 [str(g) for g in z["games"]]), settings

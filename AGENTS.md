@@ -56,3 +56,12 @@ gVisor container from `OPTIMIZATIONS.md` benchmark C). Play colour-paired
 games with `experiments.obscuro.match --base-time 180 --increment 2
 --workers 1`, and report score, Elo with a 95% interval, and any search
 failures or fallbacks. Shorter budgets are smoke tests only.
+
+## Training runs use the dataset cache (standing rule)
+
+Every real training run builds its dataset with a cache, e.g.
+`OpponentMoveDataset(paths, min_elo=1700, cache='out/cache/opponent_<data>_elo1700.npz')`,
+so later runs load the preprocessed arrays instead of re-parsing and
+re-validating every replay. Name the cache by data snapshot and settings; a cache
+built with other settings raises rather than being reused. Rebuild (delete the
+file) only when the replay set or the dataset code changes.

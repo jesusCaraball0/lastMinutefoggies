@@ -102,6 +102,8 @@ class Dataset(unittest.TestCase):
         for i in (0, 7, len(ds) - 1):
             for key in ('views', 'moves', 'valid', 'legal', 'target'):
                 self.assertTrue(torch.equal(ds[i][key], again[i][key]))
+        with self.assertRaises(ValueError):
+            OpponentMoveDataset([], min_elo=1700, cache=cache)
         parts = split_by_game(ds, (0.5, 0.25, 0.25), seed=1)
         self.assertEqual(sum(len(p) for p in parts), len(ds))
         owners = [{ds.data.games[i] for i in p.indices} for p in parts]

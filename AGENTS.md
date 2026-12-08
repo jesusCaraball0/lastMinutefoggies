@@ -45,3 +45,14 @@ label the finite development tree or legacy carryover flags as full paper parity
 The current integrated entry point is `bots/misty/arena.py --profile obscuro-repro`.
 Read `docs/OBSCURO_RUNBOOK.md` for its exact-state resource limits, worker modes,
 evaluator settings and remaining certification gaps. Main `9790a19` is integrated.
+
+## Benchmarking bots (standing rule)
+
+Compare versions under **tournament conditions**, not shortened budgets:
+the shipped driver (`bots/obscuro_native/tournament.py`) with its defaults
+(5 s search cap, 4 GiB memory limits), the course clock **180+2**, and **2 CPUs
+per bot** (pin each side, e.g. `taskset -c 0,1` / `taskset -c 2,3`, or the
+gVisor container from `OPTIMIZATIONS.md` benchmark C). Play colour-paired
+games with `experiments.obscuro.match --base-time 180 --increment 2
+--workers 1`, and report score, Elo with a 95% interval, and any search
+failures or fallbacks. Shorter budgets are smoke tests only.

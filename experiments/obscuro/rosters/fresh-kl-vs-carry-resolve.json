@@ -1,18 +1,54 @@
 {
   "players": [
     {
-      "label": "tournament driver, fresh 64+64 roots + KL gadget (lambda 0.15)",
+      "label": "tournament driver, fresh 64+64 roots + KL gadget (lambda 0.15), tournament settings (5 s, 2 CPUs)",
       "type": "command",
-      "argv": ["env", "FOW_REQUIRE_RUST=1", "OBSCURO_SF_INPROC=0", "python", "-u", "{root}/bots/obscuro_native/tournament.py",
-               "--stockfish", "{root}/out/external/stockfish14/src/stockfish", "--search-seconds", "1",
-               "--root-sampling", "fresh", "--root-gadget", "kl", "--seed", "{seed}", "--telemetry", "-"]
+      "argv": [
+        "taskset",
+        "-c",
+        "0,1",
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "OBSCURO_SF_INPROC=0",
+        "python",
+        "-u",
+        "{root}/bots/obscuro_native/tournament.py",
+        "--stockfish",
+        "{root}/out/external/stockfish14/src/stockfish",
+        "--root-sampling",
+        "fresh",
+        "--root-gadget",
+        "kl",
+        "--seed",
+        "{seed}",
+        "--telemetry",
+        "-"
+      ]
     },
     {
-      "label": "tournament driver, paper C.1 carryover (256 roots) + Resolve/Maxmargin",
+      "label": "tournament driver, paper C.1 carryover (256 roots) + Resolve/Maxmargin, tournament settings (5 s, 2 CPUs)",
       "type": "command",
-      "argv": ["env", "FOW_REQUIRE_RUST=1", "OBSCURO_SF_INPROC=0", "python", "-u", "{root}/bots/obscuro_native/tournament.py",
-               "--stockfish", "{root}/out/external/stockfish14/src/stockfish", "--search-seconds", "1",
-               "--root-sampling", "carry", "--root-gadget", "resolve-maxmargin", "--seed", "{seed}", "--telemetry", "-"]
+      "argv": [
+        "taskset",
+        "-c",
+        "2,3",
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "OBSCURO_SF_INPROC=0",
+        "python",
+        "-u",
+        "{root}/bots/obscuro_native/tournament.py",
+        "--stockfish",
+        "{root}/out/external/stockfish14/src/stockfish",
+        "--root-sampling",
+        "carry",
+        "--root-gadget",
+        "resolve-maxmargin",
+        "--seed",
+        "{seed}",
+        "--telemetry",
+        "-"
+      ]
     }
   ]
 }

@@ -212,6 +212,33 @@ Three levels, in order:
 - **Decision:** defaults are now Muon 0.01 / Adam 1.5e-4 and
   `--eval-every 2000` for the big run. Drop lr04.
 
+### 2026-12-08: speed and progress output for the big run (Mac mini, 24 GB)
+
+- Full ≥ 1700 download: 210,850 games, ~13.7M decisions (~12.3M train). At
+  the MacBook's ~150 examples/s, one pass is ~23 h, so 10 passes is out.
+  **Default is now 2 passes** (`--epochs 2`): with this much data the model
+  is unlikely to overfit in 1–2 passes.
+- Why it's slow: ~20M weights × 64 tokens × 10 layers ≈ 8 GFLOP per example
+  forward + backward; 150 ex/s ≈ 1.2 TFLOP/s, near what the MacBook GPU
+  sustains in fp32. The GPU is busy, not starved for data.
+- **Mixed precision on Macs:** autocast used to be CUDA-only. `--precision
+  auto` (default) now uses bf16 on cuda and mps, fp32 on CPU; `fp16` (with a
+  GradScaler) and `fp32` are available. Weights and optimizer state stay
+  fp32, and the loss is computed in fp32. Expected 1.5–2x on Apple GPUs; not
+  yet measured on MPS. If the loss misbehaves, rerun with `--precision fp32`.
+- **Default batch 256** (fits easily in ~17 GB, 70% of the mini's 24 GB).
+  Learning rates stay at the lr01 values tuned at batch 128; batch 512 also
+  fits but is untested.
+- **Progress output:** a tqdm bar for training showing the running train loss,
+  the uniform baseline on the same batches, train top-1, grad norm, lr and
+  examples/s (`--log-every 25`); a quick validation on 40 val batches every 250
+  steps (`--quick-eval-every`, `--quick-eval-batches`); a full validation every
+  2000 steps (checkpoint selection). All rows go to metrics.jsonl with
+  `kind` = quick or full. Validation, temperature fit and test have their own
+  bars.
+- Suggested split for the full data: `--split 0.98 0.01 0.01` (~137k val and
+  test decisions each; a full check takes ~2 min instead of ~10).
+
 ## Results
 
 Best so far (10-minute test, lr01): test nll 2.459 vs 3.383 uniform, top-1

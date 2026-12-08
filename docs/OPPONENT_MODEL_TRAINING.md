@@ -184,11 +184,38 @@ Three levels, in order:
   decision; 20k games ≈ 1M+ decisions ≈ 2.5 GB). It now stores compact numpy
   arrays per game (~0.4 KB per decision while building).
 
+### 2026-12-07: three 10-minute learning-rate tests (Jesus's Mac, MPS)
+
+- Setup: 20,000-game snapshot of the ≥ 1700 download (1.30M decisions: 1.17M
+  train / 66k val / 64k test, split by game), 10 layers × 256 + smolgen,
+  batch 128, 2 workers, `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.45`, watchdog
+  (kill on swap +1 GB or free disk < 3 GB; never fired). Uniform over legal
+  moves scores 3.383 test nll.
+- Results (test set):
+
+  | run | Muon / Adam lr | steps | test nll | top-1 | top-5 | T |
+  |---|---|---|---|---|---|---|
+  | lr01 | 0.01 / 1.5e-4 | 822 | **2.459** | 32.9% | 61.8% | 1.015 |
+  | lr02 | 0.02 / 3e-4 | 766 | 2.505 | 32.2% | 60.5% | 0.999 |
+  | lr04 | 0.04 / 6e-4 | 751 | 2.594 | 30.3% | 58.1% | 0.987 |
+
+- lr01 led at every validation check; lr04 plateaued between steps 250 and
+  500. Each run saw only ~100k examples (< 0.1 epoch) and loss was still
+  falling, so this compares the early phase only.
+- Fitted temperature ≈ 1.0 everywhere: raw probabilities are already
+  calibrated.
+- Speed: ~1.2 steps/s (~150 examples/s) at batch 128; one epoch of 1.17M
+  decisions ≈ 2.2 h. Validation over 66k decisions takes ~1 min, so
+  `--eval-every 250` cost ~30% of a 10-minute run.
+- Memory: trainer peaked at 5.6–6.0 GB, swap growth ≤ 133 MB (a one-off bump
+  around validation), no NaNs or GPU errors.
+- **Decision:** defaults are now Muon 0.01 / Adam 1.5e-4 and
+  `--eval-every 2000` for the big run. Drop lr04.
+
 ## Results
 
-None yet: waiting for the ≥ 1700 download. The pipeline was smoke-tested on 7
-local games (it trains, evaluates, fits a temperature and writes
-`result.json`; numbers from 7 games are meaningless).
+Best so far (10-minute test, lr01): test nll 2.459 vs 3.383 uniform, top-1
+32.9%, top-5 61.8%. See the 2026-12-07 learning-rate entry above.
 
 ## Open questions
 

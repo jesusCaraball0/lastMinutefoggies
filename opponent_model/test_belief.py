@@ -194,7 +194,7 @@ class BeliefWeights(unittest.TestCase):
         from opponent_model.model import ModelConfig, OpponentModel
         from opponent_model.scorer import OpponentScorer
         torch.manual_seed(0)
-        scorer = OpponentScorer(OpponentModel(ModelConfig(layers=1, dim=32, heads=4)), mover_white=False)
+        scorer = OpponentScorer.from_torch(OpponentModel(ModelConfig(layers=1, dim=32, heads=4)), mover_white=False)
         self.cls.opponent_scorer = scorer
         board = FowBoard()
         belief = self.cls.initial(True, max_states=100000)

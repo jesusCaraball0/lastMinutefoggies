@@ -147,6 +147,32 @@ Three levels, in order:
   weights still add); after a belief repair the pre-repair history is
   approximate.
 
+### 2026-12-07: running it in the arena (ONNX)
+
+- **The arena already ships ONNX Runtime 1.24.2 and PyTorch 2.10 CPU** (course
+  README, runtime table), so nothing is bundled but the model file. ONNX only,
+  no numpy fallback (Jesus).
+- `python -m opponent_model.export best.pt opponent.onnx --int8` writes the
+  fp32 export (checked against torch: max logit difference 8e-7) and an int8
+  dynamic-quantized copy. Config and fitted temperature are ONNX metadata.
+  `OpponentScorer.load` picks the backend by file type; ONNX Runtime runs with
+  2 intra-op threads (the arena's 2 cores; the search is idle during the belief
+  step).
+- **Measured, 10-layer model, 256 real belief queries, 2 threads, idle CPU:**
+  torch ≈ ONNX fp32 ≈ 2.0 s (both compute-bound: ~1.2 GFLOP per query, much of
+  it smolgen's 256→4096 maps); int8 1.2–1.5 s; encoding the queries 0.02 s.
+  int8 changed probabilities by at most 0.001 on random weights; recheck on
+  the trained model before using it.
+- **Size:** fp32 79 MB, int8 24 MB. A submission with the int8 model is 56.5 MiB
+  compressed (limit 128).
+- **Submission:** `make_submission.py --opponent-model opponent_int8.onnx`
+  bundles the model and the `opponent_model` package; `run.sh` passes
+  `--opponent-model` when the model is present. A 20-ply game through the
+  driver with the int8 model: every move searched, model step 0.2–1.2 s.
+- **Speed is still the issue:** 1.2 s per opponent move at top-256 comes out of
+  a 5 s search. Options if it hurts: top-128, fewer layers, or a narrower
+  smolgen.
+
 ## Results
 
 None yet: waiting for the ≥ 1700 download. The pipeline was smoke-tested on 7

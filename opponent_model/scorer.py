@@ -7,51 +7,90 @@ its legal moves) and returns, per query, log π of each legal move:
     π = (1 - floor) * softmax(logits / T) + floor / |legal classes|
 
 with T the checkpoint's fitted temperature. Only the ``top`` heaviest belief
-states are scored per opponent move (the big model is ~5.7 ms per state on
-CPU); the belief gives every other state uniform odds over its legal moves. Promotions share one from/to class
-in the model; the queen promotion takes the class probability and the
-under-promotions a small share of it (``underpromotion``), renormalised so the
-query's probabilities sum to 1.
+states are scored per opponent move (the big model costs milliseconds per
+state on CPU); the belief gives every other state uniform odds over its legal
+moves. Promotions share one from/to class in the model; the queen promotion
+takes the class probability and the under-promotions a small share of it
+(``underpromotion``), renormalised so the query's probabilities sum to 1.
+
+Backends: ``OpponentScorer.load`` picks by file type: ``.onnx`` runs on ONNX
+Runtime (what the arena uses; it ships onnxruntime 1.24.2), anything else is
+a torch checkpoint (training and tests).
 """
+import json
 import math
 
 import numpy as np
-import torch
 
 from opponent_model.dataset import encode_query
-from opponent_model.model import ModelConfig, OpponentModel, move_log_probs
+
+
+def _log_probs(logits, legal, temperature, floor):
+    """numpy version of model.move_log_probs: [B,4096] -> [B,4096]."""
+    z = np.where(legal, logits / temperature, -np.inf)
+    top = z.max(-1, keepdims=True)
+    logp = z - top - np.log(np.exp(z - top).sum(-1, keepdims=True))
+    if floor <= 0:
+        return logp
+    count = legal.sum(-1, keepdims=True)
+    with np.errstate(divide="ignore"):
+        uniform = np.where(legal, -np.log(count), -np.inf)
+        return np.logaddexp(logp + math.log1p(-floor), uniform + math.log(floor))
 
 
 class OpponentScorer:
-    def __init__(self, model, *, mover_white, temperature=1.0, floor=0.02, underpromotion=0.01,
-                 top=256, batch=256, device="cpu"):
+    def __init__(self, logits_fn, window, *, mover_white, temperature=1.0, floor=0.02,
+                 underpromotion=0.01, top=256, batch=256):
         # top: states per opponent move sent to the model (heaviest first);
         # the rest get uniform odds over their legal moves. None: all states.
-        self.top = top
-        self.model = model.eval().to(device)
-        self.window = model.cfg.window
+        self.logits_fn, self.window, self.top = logits_fn, window, top
         self.mover_white = mover_white
         self.temperature, self.floor, self.underpromotion = temperature, floor, underpromotion
-        self.batch, self.device = batch, torch.device(device)
+        self.batch = batch
 
     @classmethod
-    def load(cls, path, *, mover_white, device="cpu", **kwargs):
-        checkpoint = torch.load(path, map_location=device)
-        model = OpponentModel(ModelConfig(**checkpoint["config"]))
+    def load(cls, path, *, mover_white, threads=2, **kwargs):
+        path = str(path)
+        if path.endswith(".onnx"):
+            import onnxruntime as ort
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = threads
+            options.inter_op_num_threads = 1
+            session = ort.InferenceSession(path, options, providers=["CPUExecutionProvider"])
+            meta = session.get_modelmeta().custom_metadata_map
+            window = json.loads(meta["config"])["window"]
+            kwargs.setdefault("temperature", float(meta.get("temperature", 1.0)))
+
+            def logits_fn(views, moves, legal):
+                return session.run(None, {"views": views, "moves": moves, "legal": legal})[0]
+            return cls(logits_fn, window, mover_white=mover_white, **kwargs)
+        import torch
+        from opponent_model.model import ModelConfig, OpponentModel
+        checkpoint = torch.load(path, map_location="cpu")
+        model = OpponentModel(ModelConfig(**checkpoint["config"])).eval()
         model.load_state_dict(checkpoint["model"])
         kwargs.setdefault("temperature", checkpoint.get("temperature", 1.0))
-        return cls(model, mover_white=mover_white, device=device, **kwargs)
+        return cls.from_torch(model, mover_white=mover_white, **kwargs)
 
-    @torch.no_grad()
+    @classmethod
+    def from_torch(cls, model, *, mover_white, **kwargs):
+        import torch
+        model = model.eval()
+
+        @torch.no_grad()
+        def logits_fn(views, moves, legal):
+            return model(torch.from_numpy(views), torch.from_numpy(moves), torch.from_numpy(legal)).numpy()
+        return cls(logits_fn, model.cfg.window, mover_white=mover_white, **kwargs)
+
     def score(self, queries):
         out = []
         for start in range(0, len(queries), self.batch):
             chunk = queries[start:start + self.batch]
             enc = [encode_query(v, m, l, self.mover_white, self.window) for v, m, l in chunk]
-            t = lambda i, dtype: torch.from_numpy(np.stack([e[i] for e in enc])).to(self.device, dtype)
-            views, moves, legal = t(0, torch.long), t(1, torch.long), t(3, torch.bool)
-            logits = self.model(views, moves, legal)
-            logp = move_log_probs(logits, self.temperature, self.floor, legal).cpu().numpy()
+            views = np.stack([e[0] for e in enc])
+            moves = np.stack([e[1] for e in enc])
+            legal = np.stack([e[3] for e in enc])
+            logp = _log_probs(self.logits_fn(views, moves, legal), legal, self.temperature, self.floor)
             for (_, _, uci), e, row in zip(chunk, enc, logp):
                 out.append(self._per_move(uci, e[4], row))
         return out

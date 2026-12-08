@@ -72,7 +72,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--output', type=Path, default=ROOT / 'out/submission/obscuro')
     p.add_argument('--stockfish-src', type=Path, default=ROOT / 'out/external/stockfish14/src')
+    p.add_argument('--opponent-model', type=Path, default=None,
+                   help='ONNX opponent model (python -m opponent_model.export ...); run.sh then '
+                        'weights the belief with it (the arena ships onnxruntime 1.24.2)')
     args = p.parse_args()
+    if args.opponent_model is not None and args.opponent_model.suffix != '.onnx':
+        raise SystemExit('--opponent-model must be an .onnx export')
     out = args.output.resolve()
     if out.exists():
         if not (out / 'run.sh').exists():
@@ -84,8 +89,12 @@ def main():
     files = ['referee.py', 'analysis/__init__.py', 'bots/__init__.py',
              'bots/obscuro_native/tournament.py', 'starters/shared/moves.py']
     files += [str(f.relative_to(ROOT)) for f in sorted((ROOT / 'analysis').glob('obscuro_*.py'))]
+    if args.opponent_model is not None:
+        files += ['opponent_model/__init__.py', 'opponent_model/dataset.py', 'opponent_model/scorer.py']
     for name in files:
         copy(ROOT / name, out / name)
+    if args.opponent_model is not None:
+        copy(args.opponent_model, out / 'models/opponent.onnx')
     shutil.copytree(ROOT / 'vendor/misty/src/fow_chess', out / 'vendor/misty/src/fow_chess',
                     ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.so', '*.dylib'))
     copy(ROOT / 'vendor/misty/LICENSE', out / 'LICENSES/misty-GPL-3.0.txt')

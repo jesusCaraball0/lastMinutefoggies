@@ -121,6 +121,9 @@ def main(argv=None):
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else
                    "mps" if torch.backends.mps.is_available() else "cpu")
     p.add_argument("--max-steps", type=int, default=None, help="stop early (smoke tests)")
+    p.add_argument("--max-minutes", type=float, default=None,
+                   help="time budget: the cosine schedule follows elapsed time and training stops "
+                        "at the budget (short test runs); validation runs at the end")
     args = p.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -148,13 +151,23 @@ def main(argv=None):
                                    adjust_lr_fn="match_rms_adamw"),
                   torch.optim.AdamW(adam_params, lr=args.adam_lr, weight_decay=args.weight_decay)]
     steps = args.max_steps or int(args.epochs * len(train_loader))
-    schedule = lambda s: min(1.0, (s + 1) / args.warmup) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / max(steps, 1))))
-    schedulers = [torch.optim.lr_scheduler.LambdaLR(o, schedule) for o in optimizers]
+    budget = None if args.max_minutes is None else 60 * args.max_minutes
+    bases = [[g["lr"] for g in o.param_groups] for o in optimizers]
+
+    def set_lr(step, elapsed):
+        progress = step / max(steps, 1)
+        if budget is not None:
+            progress = max(progress, elapsed / budget)
+        factor = min(1.0, (step + 1) / args.warmup) * 0.5 * (1 + math.cos(math.pi * min(1.0, progress)))
+        for o, base in zip(optimizers, bases):
+            for g, lr in zip(o.param_groups, base):
+                g["lr"] = lr * factor
     params = sum(x.numel() for x in model.parameters())
     config = dict(vars(args), model=cfg.to_dict(), parameters=params, steps=steps,
                   data=str(args.data), cache=str(args.cache), out=str(args.out))
     (args.out / "config.json").write_text(json.dumps(config, indent=1, default=str))
-    print(f"{params / 1e6:.2f}M parameters, {steps} steps on {device}", flush=True)
+    print(f"{params / 1e6:.2f}M parameters, {steps} steps on {device}"
+          + (f", at most {args.max_minutes:g} min" if budget else ""), flush=True)
 
     autocast = (torch.autocast(device.type, dtype=torch.bfloat16) if device.type == "cuda"
                 else torch.autocast("cpu", enabled=False))
@@ -171,10 +184,12 @@ def main(argv=None):
                 o.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            for o, s in zip(optimizers, schedulers):
+            set_lr(step, time.time() - started)
+            for o in optimizers:
                 o.step()
-                s.step()
             step += 1
+            if budget is not None and time.time() - started >= budget:
+                steps = step   # final validation below, then stop
             if step % 50 == 0:
                 print(f"step {step}/{steps} loss {loss.item():.4f} {time.time() - started:.0f}s", flush=True)
             if step % args.eval_every == 0 or step == steps:

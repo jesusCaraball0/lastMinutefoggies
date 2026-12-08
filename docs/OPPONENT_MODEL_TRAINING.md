@@ -173,6 +173,17 @@ Three levels, in order:
   a 5 s search. Options if it hurts: top-128, fewer layers, or a narrower
   smolgen.
 
+### 2026-12-07: first test runs crashed Jesus's Mac (memory)
+
+- Measured afterwards: one training step of the 10-layer model needs ~6.1 GB at
+  batch 512 and ~1.9 GB at batch 128 (CPU, peak RSS). On Apple silicon the GPU
+  shares system RAM, and the Mac was low on disk (too little for swap to
+  grow), so batch 512 plus the dataset build plus the running downloader was
+  too much. **Default batch is now 128**, DataLoader workers 2.
+- The dataset build kept every decision in Python lists (~2.1 KB per
+  decision; 20k games ≈ 1M+ decisions ≈ 2.5 GB). It now stores compact numpy
+  arrays per game (~0.4 KB per decision while building).
+
 ## Results
 
 None yet: waiting for the ≥ 1700 download. The pipeline was smoke-tested on 7

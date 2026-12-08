@@ -155,7 +155,10 @@ class OpponentMoveDataset:
             _save(cache, self.data, settings)
 
     def _build(self, paths, skip_bad, progress):
-        views, moves, plies, elo, start, legal, legal_at, games = [], [], [], [], [], [], [0], []
+        # Per game, compact numpy arrays (concatenated once at the end): about
+        # 150 bytes per decision while building instead of ~2 KB of Python lists.
+        views, moves, plies, elo, start, legal, legal_len, games = [], [], [], [], [], [], [], []
+        total = 0
         iterator = paths
         if progress:
             from tqdm import tqdm
@@ -173,20 +176,21 @@ class OpponentMoveDataset:
             for seq in sides.values():
                 if seq is None or not seq["views"]:
                     continue
-                first = len(views)
-                for v, m, p, l in zip(seq["views"], seq["moves"], seq["plies"], seq["legal"]):
-                    views.append(v)
-                    moves.append(m)
-                    plies.append(p)
-                    elo.append(seq["elo"] if seq["elo"] is not None else np.nan)
-                    start.append(first)
-                    legal.extend(l)
-                    legal_at.append(len(legal))
-                    games.append(gid)
-        return _Flat(np.asarray(views, np.int8).reshape(-1, 64), np.asarray(moves, np.int16),
-                     np.asarray(plies, np.int16), np.asarray(elo, np.float32),
-                     np.asarray(start, np.int64), np.asarray(legal, np.int16),
-                     np.asarray(legal_at, np.int64), games)
+                n = len(seq["views"])
+                views.append(np.asarray(seq["views"], np.int8).reshape(n, 64))
+                moves.append(np.asarray(seq["moves"], np.int16))
+                plies.append(np.asarray(seq["plies"], np.int16))
+                elo.append(np.full(n, np.nan if seq["elo"] is None else seq["elo"], np.float32))
+                start.append(np.full(n, total, np.int64))
+                legal.append(np.fromiter((m for l in seq["legal"] for m in l), np.int16))
+                legal_len.append(np.fromiter((len(l) for l in seq["legal"]), np.int64, n))
+                games.extend([gid] * n)
+                total += n
+        cat = lambda xs, dtype, shape=(0,): np.concatenate(xs) if xs else np.zeros(shape, dtype)
+        legal_at = np.zeros(total + 1, np.int64)
+        np.cumsum(cat(legal_len, np.int64), out=legal_at[1:])
+        return _Flat(cat(views, np.int8, (0, 64)), cat(moves, np.int16), cat(plies, np.int16),
+                     cat(elo, np.float32), cat(start, np.int64), cat(legal, np.int16), legal_at, games)
 
     def __len__(self):
         return len(self.data.moves)

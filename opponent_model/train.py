@@ -111,13 +111,16 @@ def main(argv=None):
     p.add_argument("--split", type=float, nargs=3, default=(0.9, 0.05, 0.05))
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--epochs", type=float, default=10)
-    p.add_argument("--batch", type=int, default=512)
+    p.add_argument("--batch", type=int, default=128,
+                   help="one training step of the 10-layer model needs ~1.9 GB at 128 and ~6.1 GB "
+                        "at 512 (measured, CPU); on a Mac that is shared with system RAM")
     p.add_argument("--muon-lr", type=float, default=0.02)
     p.add_argument("--adam-lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--warmup", type=int, default=500, help="warmup steps")
     p.add_argument("--eval-every", type=int, default=1000, help="steps between validations")
-    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--workers", type=int, default=2,
+                   help="DataLoader worker processes (each holds a copy of the dataset on macOS)")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else
                    "mps" if torch.backends.mps.is_available() else "cpu")
     p.add_argument("--max-steps", type=int, default=None, help="stop early (smoke tests)")

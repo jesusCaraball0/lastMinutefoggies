@@ -176,3 +176,81 @@ class KlGadgetSearch(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class _PeakedScorer:
+    """pi(move) ∝ exp(to_square / 3): a stand-in opponent model with strong preferences."""
+    window = 8
+    top = None
+
+    def score(self, queries):
+        import chess
+        out = []
+        for _, _, legal in queries:
+            z = [chess.Move.from_uci(u).to_square / 3 for u in legal]
+            top = max(z)
+            norm = math.log(sum(math.exp(x - top) for x in z)) + top
+            out.append([x - norm for x in z])
+        return out
+
+
+@unittest.skipUnless(HAVE, 'needs rebuilt fow_rust and FOW_STOCKFISH')
+class ModelWeightsReachTheSearch(unittest.TestCase):
+    """End to end: opponent-model belief weights -> fresh root draw -> root
+    priors -> KL gadget prior. With carry sampling the weights are unused."""
+
+    def setUp(self):
+        from unittest import mock
+        patch = mock.patch.dict(os.environ, {'OBSCURO_NATIVE_TREE': '1', 'OBSCURO_NATIVE_AUDIT': '0'})
+        patch.start()
+        self.addCleanup(patch.stop)
+        from analysis.obscuro_state_belief import NativeStateBelief
+        self.cls = NativeStateBelief
+        self.addCleanup(setattr, NativeStateBelief, 'opponent_scorer', None)
+
+    def play(self, scorer, sampling):
+        import chess
+        from referee import FowBoard, fow_moves, observation
+        from analysis.obscuro_chess_eval import ChessEvaluator
+        from analysis.obscuro_incremental_live import IncrementalChessSession
+        self.cls.opponent_scorer = scorer
+        evaluator = ChessEvaluator(SF, fallback='material')
+        self.addCleanup(evaluator.close)
+        kwargs = dict(root_sampling='fresh', fresh=FreshRootConfig(16, 16), root_gadget='kl') \
+            if sampling == 'fresh' else {}
+        session = IncrementalChessSession(evaluator=evaluator, max_nodes=200000, seed=7, workers=3, **kwargs)
+        self.addCleanup(session.close_native)
+        board, belief, rng = FowBoard(), self.cls.initial(True, max_states=100000), random.Random(5)
+        for _ in range(3):
+            result = session.choose(belief, sorted(m.uci() for m in fow_moves(board)),
+                                    iterations=10**6, budget_seconds=0.5)
+            board.push(chess.Move.from_uci(result.move))
+            belief = belief.advance(observation(board, True), own_action=result.move)
+            reply = rng.choice(sorted(m.uci() for m in fow_moves(board)))
+            board.push(chess.Move.from_uci(reply))
+            belief = belief.advance(observation(board, True))
+        result = session.choose(belief, sorted(m.uci() for m in fow_moves(board)),
+                                iterations=10**6, budget_seconds=0.5)
+        return belief, session, result
+
+    def test_fresh_roots_follow_model_weights(self):
+        belief, session, result = self.play(_PeakedScorer(), 'fresh')
+        w = belief.weights
+        self.assertIsNotNone(w)
+        self.assertGreater(max(w) / min(w), 10)            # the model made the belief non-uniform
+        priors = list(session._priors.values())
+        self.assertGreater(len(priors), 1)
+        self.assertGreater(max(priors) / min(priors), 2)   # ... and the roots inherit it
+        lam, prior = session._tree.kl_gadget()
+        self.assertGreater(max(prior) / min(prior), 2)     # ... and so does the KL gadget prior
+
+    def test_without_model_fresh_priors_are_uniform(self):
+        belief, session, result = self.play(None, 'fresh')
+        self.assertIsNone(getattr(belief, 'weights', None))
+        priors = list(session._priors.values())
+        self.assertAlmostEqual(max(priors), min(priors), places=12)
+
+    def test_carry_ignores_weights(self):
+        belief, session, result = self.play(_PeakedScorer(), 'carry')
+        self.assertIsNotNone(belief.weights)
+        self.assertEqual(session._priors, {})              # carry: no priors, every new root reach 1

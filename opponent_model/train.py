@@ -117,6 +117,12 @@ def main(argv=None):
     p.add_argument("--dropout", type=float, default=0.0)
     p.add_argument("--pair-bias", choices=("smolgen", "static", "none"), default="smolgen",
                    help="square-pair attention bias (default: Leela's smolgen)")
+    p.add_argument("--qk-norm", action="store_true",
+                   help="LayerNorm each head's q and k (bounds attention scores; fp16-safe)")
+    p.add_argument("--sandwich-norm", action="store_true",
+                   help="LayerNorm each block's attention/MLP output before the residual add")
+    p.add_argument("--smolgen-cap", type=float, default=0.0,
+                   help="soft cap on the smolgen bias, cap*tanh(b/cap); 0 = off (try 10)")
     p.add_argument("--split", type=float, nargs=3, default=(0.98, 0.01, 0.01),
                    help="train/val/test fractions by game; 1%% of the full download is ~137k decisions")
     p.add_argument("--seed", type=int, default=0)
@@ -174,7 +180,8 @@ def main(argv=None):
     train_loader, val_loader, test_loader = loader(train, True), loader(val, False), loader(test, False)
 
     cfg = ModelConfig(window=args.window, layers=args.layers, dim=args.dim, heads=args.heads,
-                      dropout=args.dropout, pair_bias=args.pair_bias)
+                      dropout=args.dropout, pair_bias=args.pair_bias,
+                      qk_norm=args.qk_norm, sandwich_norm=args.sandwich_norm, smolgen_cap=args.smolgen_cap)
     model = OpponentModel(cfg).to(device)
     if args.init is not None:
         init = torch.load(args.init, map_location="cpu")

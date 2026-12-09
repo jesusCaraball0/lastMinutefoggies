@@ -41,6 +41,22 @@ class Model(unittest.TestCase):
         self.assertEqual(tuple(bias.shape), (len(x), 4, 64, 64))
         self.assertGreater((bias[0] - bias[-1]).abs().max().item(), 0)
 
+    def test_stability_switches(self):
+        torch.manual_seed(0)
+        b = _batch()
+        cfg = ModelConfig(layers=2, dim=32, heads=4, qk_norm=True, sandwich_norm=True, smolgen_cap=10.0)
+        model = OpponentModel(cfg)
+        torch.nn.init.normal_(model.smolgen_shared.weight, std=50.0)   # huge raw bias
+        logits = model(b['views'], b['moves'], b['legal'])
+        self.assertTrue(torch.isfinite(logits[b['legal']]).all())
+        bias = model.blocks[0].smolgen(torch.randn(3, 64, 32))
+        self.assertLessEqual(bias.abs().max().item(), 10.0 + 1e-4)
+        # the default config adds none of these modules, so big_v1 checkpoints still load strictly
+        plain = OpponentModel(ModelConfig(layers=2, dim=32, heads=4))
+        self.assertFalse(any('q_norm' in k or 'out_norm' in k for k in plain.state_dict()))
+        self.assertTrue(any('q_norm' in k for k in model.state_dict()))
+        self.assertTrue(any('attn_out_norm' in k for k in model.state_dict()))
+
     def test_param_groups_cover_everything_once(self):
         model = OpponentModel(ModelConfig(layers=2, dim=32, heads=4))
         muon, adam = param_groups(model)

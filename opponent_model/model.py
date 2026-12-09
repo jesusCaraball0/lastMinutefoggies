@@ -40,6 +40,10 @@ class ModelConfig:
     pair_bias: str = "smolgen"       # 'smolgen' | 'static' | 'none'
     smolgen_square: int = 32         # features per square fed to smolgen
     smolgen_hidden: int = 256        # position summary / per-head width
+    # stability switches (off = the big_v1 architecture, so old checkpoints load)
+    qk_norm: bool = False            # LayerNorm on each head's q and k before the dot product
+    sandwich_norm: bool = False      # LayerNorm on each branch output before the residual add
+    smolgen_cap: float = 0.0         # > 0: bias = cap * tanh(bias / cap)
 
     def to_dict(self):
         return asdict(self)
@@ -58,13 +62,17 @@ class Smolgen(nn.Module):
         self.per_head = nn.Linear(hid, h * hid)
         self.norm2 = nn.LayerNorm(hid)
         self.shared = shared                       # Linear(hid, 4096), one for all layers
+        self.cap = cfg.smolgen_cap
 
     def forward(self, x):
         b = x.shape[0]
         z = self.compress(x).reshape(b, -1)
         z = self.norm1(F.silu(self.summary(z)))
         z = self.norm2(F.silu(self.per_head(z).view(b, self.heads, self.hidden)))
-        return self.shared(z).view(b, self.heads, 64, 64)
+        bias = self.shared(z).view(b, self.heads, 64, 64)
+        if self.cap > 0:
+            bias = self.cap * torch.tanh(bias / self.cap)
+        return bias
 
 
 class Block(nn.Module):
@@ -81,6 +89,11 @@ class Block(nn.Module):
         self.up = nn.Linear(d, cfg.mlp_ratio * d, bias=False)
         self.down = nn.Linear(cfg.mlp_ratio * d, d, bias=False)
         self.drop = nn.Dropout(cfg.dropout)
+        hd = d // h
+        self.q_norm = nn.LayerNorm(hd) if cfg.qk_norm else None
+        self.k_norm = nn.LayerNorm(hd) if cfg.qk_norm else None
+        self.attn_out_norm = nn.LayerNorm(d) if cfg.sandwich_norm else None
+        self.mlp_out_norm = nn.LayerNorm(d) if cfg.sandwich_norm else None
         if cfg.pair_bias not in ("smolgen", "static", "none"):
             raise ValueError("pair_bias must be 'smolgen', 'static' or 'none'")
         self.bias = nn.Parameter(torch.zeros(h, 64, 64)) if cfg.pair_bias == "static" else None
@@ -90,6 +103,8 @@ class Block(nn.Module):
         b, n, d = x.shape
         y = self.norm1(x)
         q, k, v = self.qkv(y).view(b, n, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
+        if self.q_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)
         mask = None
         if self.bias is not None:
             mask = self.bias.to(q.dtype).unsqueeze(0)
@@ -97,8 +112,14 @@ class Block(nn.Module):
             mask = self.smolgen(y).to(q.dtype)
         a = F.scaled_dot_product_attention(q, k, v, attn_mask=mask,
                                            dropout_p=self.drop.p if self.training else 0.0)
-        x = x + self.drop(self.proj(a.transpose(1, 2).reshape(b, n, d)))
-        return x + self.drop(self.down(F.gelu(self.up(self.norm2(x)))))
+        a = self.proj(a.transpose(1, 2).reshape(b, n, d))
+        if self.attn_out_norm is not None:
+            a = self.attn_out_norm(a)
+        x = x + self.drop(a)
+        m = self.down(F.gelu(self.up(self.norm2(x))))
+        if self.mlp_out_norm is not None:
+            m = self.mlp_out_norm(m)
+        return x + self.drop(m)
 
 
 class OpponentModel(nn.Module):

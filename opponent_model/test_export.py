@@ -41,6 +41,9 @@ class Export(unittest.TestCase):
             _checkpoint(self.dir / 'm.pt', cfg)
             error = export(self.dir / 'm.pt', self.dir / ('m_%s.onnx' % bias))
             self.assertLess(error, 1e-4, bias)
+        cfg = ModelConfig(layers=2, dim=32, heads=4, qk_norm=True, sandwich_norm=True, smolgen_cap=10.0)
+        _checkpoint(self.dir / 'm.pt', cfg)
+        self.assertLess(export(self.dir / 'm.pt', self.dir / 'm_stable.onnx'), 1e-4)
 
     def test_onnx_scorer_equals_torch_scorer_on_belief_queries(self):
         from analysis.obscuro_state_belief import NativeStateBelief

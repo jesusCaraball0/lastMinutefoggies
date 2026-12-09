@@ -275,6 +275,24 @@ Three levels, in order:
   top-1 equal, top-5 within 0.1 pt, top pick agrees 94.9%. On the M4, int8 is
   not faster (0.68 vs 0.63 s per 256 states, 2 threads).
 
+### 2026-12-09: stability switches for future runs (off by default)
+
+- After the fp16 overflow, three standard fixes are available as flags; the
+  defaults reproduce the big_v1 architecture, so its checkpoints still load:
+  - `--qk-norm`: LayerNorm on each head's q and k before the dot product, so
+    attention scores stay bounded.
+  - `--smolgen-cap 10`: the smolgen bias (added to the scores after the
+    sqrt(d) scaling, uncapped; the top overflow suspect) becomes
+    10·tanh(b/10).
+  - `--sandwich-norm`: LayerNorm on each attention/MLP output before it is
+    added to the residual stream (Gemma 2/3 style), which stops the stream
+    from growing layer by layer.
+- The move head now divides q by sqrt(d) before its dot product (same
+  output, no 16-bit overflow of the raw sum).
+- These change the architecture, so a run with them starts from scratch (no
+  `--init` from big_v1). Untested at scale: compare against big_v1 at equal
+  time before relying on them, and only then retry `--precision fp16`.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

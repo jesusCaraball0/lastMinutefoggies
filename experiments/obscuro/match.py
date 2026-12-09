@@ -17,7 +17,7 @@ import json
 import math
 import statistics
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -99,8 +99,21 @@ def main() -> int:
     tasks = [(str(args.output), players, i, args.seed + i, first_white,
               args.base_time, args.increment, args.max_plies)
              for i in range(args.pairs) for first_white in (True, False)]
+    print(f"{len(tasks)} games, {args.workers} at a time; a line per finished game "
+          f"(each can take ~5-10 min at {args.base_time:g}+{args.increment:g})", flush=True)
+    games = [None] * len(tasks)
+    score, done = 0.0, 0
     with ProcessPoolExecutor(args.workers) as pool:
-        games = list(pool.map(play, tasks))
+        futures = {pool.submit(play, t): i for i, t in enumerate(tasks)}
+        for future in as_completed(futures):
+            g = games[futures[future]] = future.result()
+            done += 1
+            if not math.isnan(g["first_score"]):
+                score += g["first_score"]
+            print(f"[{done}/{len(tasks)}] pair {g['pair']} first={'white' if g['first_is_white'] else 'black'}: "
+                  f"{g['result']} ({g['reason']}, {g['plies']} plies)"
+                  + (f" FAILED side {g['failed_side']}" if g["failed_side"] is not None else "")
+                  + f"  first player total {score:g}/{done}", flush=True)
     summary = {"roster": players, "pairs": args.pairs, "seed": args.seed,
                "time_control": [args.base_time, args.increment],
                "first": players[0]["label"], "second": players[1]["label"], **summarize(games)}

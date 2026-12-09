@@ -2,7 +2,7 @@
   "_note": "macOS roster (no taskset): run one game at a time (--workers 1) on a machine with >= 4 free cores. Both sides use the deployed defaults (carry roots, Resolve/Maxmargin); only the opponent model differs.",
   "players": [
     {
-      "label": "deployed defaults + opponent model big_v2 (int8 ONNX, top 256)",
+      "label": "deployed defaults + opponent model big_v1 (int8 ONNX, top 256)",
       "type": "command",
       "argv": [
         "env",
@@ -14,7 +14,7 @@
         "--stockfish",
         "{root}/out/external/stockfish14/src/stockfish",
         "--opponent-model",
-        "{root}/out/opponent/big_v2/opponent_int8.onnx",
+        "{root}/out/opponent/big_v1/opponent_int8.onnx",
         "--seed",
         "{seed}",
         "--telemetry",

@@ -146,8 +146,9 @@ class OpponentModel(nn.Module):
         for block in self.blocks:
             x = block(x)
         x = self.norm(x)
-        logits = torch.einsum("bfd,btd->bft", self.q(x), self.k(x)).reshape(x.shape[0], MOVES)
-        logits = logits / math.sqrt(self.cfg.dim)
+        # scale before the dot product (same result) so a 16-bit sum can't overflow first
+        q = self.q(x) / math.sqrt(self.cfg.dim)
+        logits = torch.einsum("bfd,btd->bft", q, self.k(x)).reshape(x.shape[0], MOVES)
         return logits.float().masked_fill(~legal, float("-inf"))
 
 

@@ -259,10 +259,26 @@ Three levels, in order:
   non-finite steps in a row instead of burning hours. `--init best.pt`
   restarts from a checkpoint's weights (fresh optimizer and schedule).
 
+### 2026-12-09: big run v1 (Mac mini, bf16, 2 passes)
+
+- Restarted in bf16 after the fp16 NaN; no NaNs. ~2.99 steps/s at batch 256
+  (~765 examples/s) on the Mac mini; 2 passes (97.7k steps) took 9.1 h.
+- **Test (128,559 held-out decisions): nll 1.915** vs 3.351 uniform,
+  **top-1 42.7%, top-5 77.6%**, temperature 1.006. Val: 1.910 / 42.8% / 77.8%.
+- Val nll at the last full checks: 80k 1.945 · 84k 1.930 · 88k 1.919 ·
+  92k 1.912 · 96k 1.910 · end 1.910. It fell ~0.007 per 1000 steps until the
+  cosine tail flattened it. Train loss ~1.88–1.89 vs val 1.91: no
+  overfitting. **Under-trained:** more passes (or a continuation with
+  `--init`) should still help.
+- Export: opponent.onnx (fp32, 79 MB, matches torch to 6e-5) and
+  opponent_int8.onnx (24 MB). int8 vs fp32 on 2,048 decisions: nll +0.004,
+  top-1 equal, top-5 within 0.1 pt, top pick agrees 94.9%. On the M4, int8 is
+  not faster (0.68 vs 0.63 s per 256 states, 2 threads).
+
 ## Results
 
-Best so far (10-minute test, lr01): test nll 2.459 vs 3.383 uniform, top-1
-32.9%, top-5 61.8%. See the 2026-12-07 learning-rate entry above.
+Best so far (big run v1, 2 passes on the full >= 1700 download): test nll
+1.915 vs 3.351 uniform, top-1 42.7%, top-5 77.6%. See the 2026-12-09 entry.
 
 ## Open questions
 

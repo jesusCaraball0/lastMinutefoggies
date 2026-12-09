@@ -244,6 +244,21 @@ Three levels, in order:
 - **Default split is now 0.98 / 0.01 / 0.01** (~137k val and test decisions
   each on the full data; a full check takes ~2 min instead of ~10 at 5%).
 
+### 2026-12-08: first full run went NaN in fp16 (Mac mini)
+
+- About 1–1.5 h into the full run, val nll and grad norm became NaN and every
+  other metric froze for an hour. Most likely an fp16 overflow in the forward
+  pass (fp16 tops out at 65504; activations in the residual stream or the
+  attention/smolgen bias grew past it). After that every step produced
+  non-finite gradients, GradScaler skipped every update, and the weights
+  stopped changing. best.pt is safe: it is only written when val nll
+  improves, and NaN never compares lower.
+- **Fixes:** `--precision auto` now means **bf16** on mps (same exponent range
+  as fp32, so no overflow; fp16 stays available as `--precision fp16`).
+  `--nan-patience 200` stops the run with a clear message after 200
+  non-finite steps in a row instead of burning hours. `--init best.pt`
+  restarts from a checkpoint's weights (fresh optimizer and schedule).
+
 ## Results
 
 Best so far (10-minute test, lr01): test nll 2.459 vs 3.383 uniform, top-1

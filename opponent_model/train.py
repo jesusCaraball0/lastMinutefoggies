@@ -127,8 +127,9 @@ def main(argv=None):
                         "~6.1 GB at 512 (measured); bf16 roughly halves activations. On a Mac that "
                         "memory is shared with system RAM")
     p.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto",
-                   help="autocast dtype for the forward pass; auto = fp16 (with loss scaling) on mps, "
-                        "bf16 on cuda, fp32 on cpu. "
+                   help="autocast dtype for the forward pass; auto = bf16 on mps and cuda, fp32 on cpu. "
+                        "fp16 (with loss scaling) is faster on older Apple GPUs but overflowed to NaN "
+                        "after ~1.5 h of the first full run. "
                         "Weights and optimizer state stay fp32")
     p.add_argument("--muon-lr", type=float, default=0.01)
     p.add_argument("--adam-lr", type=float, default=1.5e-4)
@@ -144,6 +145,11 @@ def main(argv=None):
                    help="DataLoader worker processes (each holds a copy of the dataset on macOS)")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else
                    "mps" if torch.backends.mps.is_available() else "cpu")
+    p.add_argument("--init", type=Path, default=None,
+                   help="start from this checkpoint's weights (e.g. a previous run's best.pt); "
+                        "optimizer state and schedule start fresh")
+    p.add_argument("--nan-patience", type=int, default=200,
+                   help="stop if the train loss or gradient is non-finite for this many steps in a row")
     p.add_argument("--max-steps", type=int, default=None, help="stop early (smoke tests)")
     p.add_argument("--max-minutes", type=float, default=None,
                    help="time budget: the cosine schedule follows elapsed time and training stops "
@@ -170,6 +176,10 @@ def main(argv=None):
     cfg = ModelConfig(window=args.window, layers=args.layers, dim=args.dim, heads=args.heads,
                       dropout=args.dropout, pair_bias=args.pair_bias)
     model = OpponentModel(cfg).to(device)
+    if args.init is not None:
+        init = torch.load(args.init, map_location="cpu")
+        model.load_state_dict(init["model"])
+        print(f"initialised from {args.init} (step {init.get('step')}, val {init.get('val')})", flush=True)
     muon_params, adam_params = param_groups(model)
     optimizers = [torch.optim.Muon(muon_params, lr=args.muon_lr, weight_decay=args.weight_decay,
                                    adjust_lr_fn="match_rms_adamw"),
@@ -195,7 +205,7 @@ def main(argv=None):
 
     precision = args.precision
     if precision == "auto":
-        precision = {"mps": "fp16", "cuda": "bf16"}.get(device.type, "fp32")
+        precision = {"mps": "bf16", "cuda": "bf16"}.get(device.type, "fp32")
     if precision == "fp32":
         autocast = torch.autocast("cpu", enabled=False)
     else:
@@ -227,6 +237,7 @@ def main(argv=None):
         log.flush()
 
     train_loss = float("nan")
+    bad_steps = 0
     model.train()
     while step < steps:
         for batch in train_loader:
@@ -245,6 +256,18 @@ def main(argv=None):
                 scaler.step(o)
             scaler.update()
             step += 1
+            # one CPU sync per step; cheap next to a 10-layer forward/backward
+            if torch.isfinite(loss.detach()) and torch.isfinite(gnorm):
+                bad_steps = 0
+            else:
+                bad_steps += 1
+                if bad_steps >= args.nan_patience:
+                    bar.close()
+                    raise SystemExit(
+                        f"stopping: loss/grad non-finite for {bad_steps} steps in a row (step {step}). "
+                        f"best.pt holds the last good checkpoint; restart with --init {args.out / 'best.pt'} "
+                        f"and --precision bf16 or fp32.")
+                continue
             with torch.no_grad():
                 run["loss"] += loss.detach()
                 run["top1"] += (logits.argmax(-1) == b["target"]).float().mean()

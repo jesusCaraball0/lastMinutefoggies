@@ -293,6 +293,24 @@ Three levels, in order:
   `--init` from big_v1). Untested at scale: compare against big_v1 at equal
   time before relying on them, and only then retry `--precision fp16`.
 
+### 2026-12-09: arena check, big_v1 vs the deployed bot (20 games)
+
+- Roster `experiments/obscuro/rosters/opponent-model-vs-deployed-mac.json`:
+  deployed defaults + big_v1 (int8 ONNX, top 256 states) vs deployed
+  defaults with uniform belief. 20 colour-paired games at 180+2, 5 s search
+  cap, on Jesus's MacBook (sides not pinned to separate CPUs).
+- First attempt was invalid: the compiled Rust engine predated the KL gadget,
+  so every search failed. Rebuilt (`maturin develop --release`) and reran.
+- **Result: model side 12–8 (60%), ≈ +70 Elo, 95% interval −68 to +237.**
+  5–5 as White, 7–3 as Black. All games ended by king capture; 0 failures,
+  0 search failures, 0 fallback moves.
+- Cost: belief step 0.73 s/move mean (uniform side 0.08), p90 1.53 s, worst
+  7.57 s; median search 755k nodes vs 867k (≈ −13%). Lowest clock 10 s vs
+  21 s.
+- Next: top-128 vs top-256 to trade a little belief quality for search time;
+  swap in big_v2 if its val nll beats 1.910; ~60 games narrows the interval
+  to about ±90 Elo.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

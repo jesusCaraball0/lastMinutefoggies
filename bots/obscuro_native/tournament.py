@@ -169,6 +169,10 @@ def main(argv=None):
     p.add_argument('--telemetry', type=Path, default=None,
                    help='default: /tmp/obscuro-PID.jsonl; "-" disables')
     args = p.parse_args(argv)
+    if args.opponent_model is not None and args.root_sampling != 'fresh':
+        # Only fresh sampling reads belief weights (64 weighted + 64 uniform roots);
+        # carry samples uniformly, so the model would cost time and change nothing.
+        p.error('--opponent-model needs --root-sampling fresh (carry never reads belief weights)')
     seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), 'little')
     rng = random.Random(seed ^ 0x5eed)
 

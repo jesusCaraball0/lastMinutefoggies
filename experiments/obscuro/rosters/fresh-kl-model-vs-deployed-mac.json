@@ -1,0 +1,47 @@
+{
+  "_note": "macOS roster (no taskset): one game at a time (--workers 1). Belief weights are only read by fresh root sampling.",
+  "players": [
+    {
+      "label": "fresh 64+64 roots + KL gadget + opponent model big_v1 (int8, top 256)",
+      "type": "command",
+      "argv": [
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "OBSCURO_SF_INPROC=0",
+        "python",
+        "-u",
+        "{root}/bots/obscuro_native/tournament.py",
+        "--stockfish",
+        "{root}/out/external/stockfish14/src/stockfish",
+        "--root-sampling",
+        "fresh",
+        "--root-gadget",
+        "kl",
+        "--opponent-model",
+        "{root}/out/opponent/big_v1/opponent_int8.onnx",
+        "--seed",
+        "{seed}",
+        "--telemetry",
+        "-"
+      ]
+    },
+    {
+      "label": "deployed defaults (carry roots, Resolve/Maxmargin, uniform belief)",
+      "type": "command",
+      "argv": [
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "OBSCURO_SF_INPROC=0",
+        "python",
+        "-u",
+        "{root}/bots/obscuro_native/tournament.py",
+        "--stockfish",
+        "{root}/out/external/stockfish14/src/stockfish",
+        "--seed",
+        "{seed}",
+        "--telemetry",
+        "-"
+      ]
+    }
+  ]
+}

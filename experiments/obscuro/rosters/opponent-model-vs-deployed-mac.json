@@ -1,5 +1,5 @@
 {
-  "_note": "macOS roster (no taskset): run one game at a time (--workers 1) on a machine with >= 4 free cores. Both sides use the deployed defaults (carry roots, Resolve/Maxmargin); only the opponent model differs.",
+  "_note": "SUPERSEDED 2026-12-09: with carry sampling the model's weights are never read, so this compared the deployed bot with a slower copy of itself. tournament.py now rejects --opponent-model without --root-sampling fresh. Use fresh-kl-model-vs-deployed-mac.json.",
   "players": [
     {
       "label": "deployed defaults + opponent model big_v1 (int8 ONNX, top 256)",

@@ -301,13 +301,22 @@ Three levels, in order:
   cap, on Jesus's MacBook (sides not pinned to separate CPUs).
 - First attempt was invalid: the compiled Rust engine predated the KL gadget,
   so every search failed. Rebuilt (`maturin develop --release`) and reran.
-- **Result: model side 12–8 (60%), ≈ +70 Elo, 95% interval −68 to +237.**
+- **SUPERSEDED (same day): this match did not test the model.** Both sides
+  used carry root sampling, and carry never reads belief weights (it tops up
+  roots uniformly with reach 1); only fresh sampling uses them. So the model
+  side was the deployed bot plus ~0.7 s/move of unused scoring, and 12–8 is
+  noise (the 95% interval includes 0). `tournament.py` now refuses
+  `--opponent-model` without `--root-sampling fresh`, and run.sh pairs the
+  model with fresh roots + KL.
+- Result as played: model side 12–8 (60%), 95% interval −68 to +237 Elo.
   5–5 as White, 7–3 as Black. All games ended by king capture; 0 failures,
   0 search failures, 0 fallback moves.
 - Cost: belief step 0.73 s/move mean (uniform side 0.08), p90 1.53 s, worst
   7.57 s; median search 755k nodes vs 867k (≈ −13%). Lowest clock 10 s vs
   21 s.
-- Next: top-128 vs top-256 to trade a little belief quality for search time;
+- Next: rerun as `fresh-kl-model-vs-deployed-mac.json` (the full new bot vs
+  deployed) and `fresh-kl-model-vs-fresh-kl-mac.json` (isolates the model).
+  Then top-128 vs top-256 to trade a little belief quality for search time;
   swap in big_v2 if its val nll beats 1.910; ~60 games narrows the interval
   to about ±90 Elo.
 

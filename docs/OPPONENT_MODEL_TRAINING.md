@@ -349,6 +349,17 @@ Three levels, in order:
   and still rejects it with plain carry. Telemetry: `coverage.weighted_topup`.
 - Roster: `carry-weighted-model-vs-deployed-mac.json`.
 
+### 2026-12-09: fresh + KL + model vs deployed (20 games, MacBook)
+
+- Roster `fresh-kl-model-vs-deployed-mac.json`, 180+2, seed 1, one game at a
+  time on Jesus's MacBook (same hardware for both sides).
+- **New bot 10.5–9.5 (52.5%), ≈ +17 Elo, 95% interval −92 to +130.** As
+  White 7–3; as Black 3–6 with 1 draw. 0 search failures, 0 fallbacks.
+- Belief step per move (mean / p90 / max): new 0.62 / 1.13 / 5.22 s, deployed
+  0.11 / 0.19 / 4.25 s. Median nodes per move 689k vs 877k (−21%).
+- Reading: roughly even while searching ~21% fewer nodes (model time + no
+  tree reuse). Next: carry-weighted + model vs deployed, same seed.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

@@ -334,6 +334,21 @@ Three levels, in order:
   state, so cost grows with belief size; worth optimising before shipping.
 - Floor ε is still untuned: sweep 0 / 0.005 / 0.02 / 0.05 / 0.1 on this test.
 
+### 2026-12-09: carry-weighted roots (model inside the deployed search)
+
+- Fresh + KL + model vs deployed was level at half time (5–5), and it changes
+  three things at once (fresh roots, KL gadget, model). Jesus asked for the
+  model inside the current setup instead.
+- `--root-sampling carry-weighted`: paper C.1 carryover as deployed (retained
+  subtree, top-up to 256 roots, Resolve/Maxmargin), except that half of the
+  top-up states are drawn by opponent-model weight and half uniformly
+  (`sample_topup_indices`). **Every new root keeps reach 1**, so the gadget
+  and its guarantee are unchanged; the model only decides which boards get
+  searched. Without a model it falls back to the plain uniform top-up.
+- `tournament.py` accepts `--opponent-model` with carry-weighted or fresh
+  and still rejects it with plain carry. Telemetry: `coverage.weighted_topup`.
+- Roster: `carry-weighted-model-vs-deployed-mac.json`.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

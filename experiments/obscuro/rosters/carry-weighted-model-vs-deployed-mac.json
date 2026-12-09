@@ -1,0 +1,45 @@
+{
+  "_note": "macOS roster (no taskset): one game at a time (--workers 1). Only difference: half the C.1 top-up roots are drawn by opponent-model weight (reach stays 1); tree reuse, 256 roots and Resolve/Maxmargin unchanged.",
+  "players": [
+    {
+      "label": "carry-weighted (256 roots, tree reuse, half the top-up by model weight) + big_v1 int8 top 256",
+      "type": "command",
+      "argv": [
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "OBSCURO_SF_INPROC=0",
+        "python",
+        "-u",
+        "{root}/bots/obscuro_native/tournament.py",
+        "--stockfish",
+        "{root}/out/external/stockfish14/src/stockfish",
+        "--root-sampling",
+        "carry-weighted",
+        "--opponent-model",
+        "{root}/out/opponent/big_v1/opponent_int8.onnx",
+        "--seed",
+        "{seed}",
+        "--telemetry",
+        "-"
+      ]
+    },
+    {
+      "label": "deployed defaults (carry roots, Resolve/Maxmargin, uniform belief)",
+      "type": "command",
+      "argv": [
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "OBSCURO_SF_INPROC=0",
+        "python",
+        "-u",
+        "{root}/bots/obscuro_native/tournament.py",
+        "--stockfish",
+        "{root}/out/external/stockfish14/src/stockfish",
+        "--seed",
+        "{seed}",
+        "--telemetry",
+        "-"
+      ]
+    }
+  ]
+}

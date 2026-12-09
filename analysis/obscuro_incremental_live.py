@@ -134,7 +134,7 @@ def carry_root_specs_reference(rows_by_group):
     return None, groups, specs
 
 
-ROOT_SAMPLING = ('carry', 'fresh')
+ROOT_SAMPLING = ('carry', 'carry-weighted', 'fresh')
 ROOT_GADGETS = ('resolve-maxmargin', 'kl')
 
 
@@ -191,7 +191,7 @@ class IncrementalChessSession:
         groups, current = [], []
         self.retention_reset = None
         try:
-            if old is not None and self.root_sampling == 'carry':
+            if old is not None and self.root_sampling in ('carry', 'carry-weighted'):
                 nodes, evidence, policies, boundary, records, groups, current = self._retain(old, belief)
         except UndefinedBlueprintValue as error:
             # The opponent reached an infoset our previous profile gave zero
@@ -240,7 +240,11 @@ class IncrementalChessSession:
         elif hasattr(belief, 'sample_roots'):  # one representative per key already
             possible = belief.size
             need = max(0, min(self.min_roots, possible)-len(current))
-            sampled = belief.sample_roots(rng, need, [records[h] for h in current])
+            if self.root_sampling == 'carry-weighted' and getattr(belief, 'weights', None) is not None:
+                # Model picks which states; reach stays 1 (paper C.1).
+                sampled, _ = belief.sample_roots_weighted(rng, need, [records[h] for h in current])
+            else:
+                sampled = belief.sample_roots(rng, need, [records[h] for h in current])
         else:
             if hasattr(belief, 'state_keys'):
                 # Exact-state transitions already computed unique canonical keys.
@@ -477,9 +481,17 @@ class IncrementalChessSession:
         covered = belief.represented_count(represented)
         marks.append(('covered', time.monotonic()))
         self._priors = {}
+        weighted_topup = 0
         if self.root_sampling == 'fresh':
             sampled, priors = sample_fresh_roots(belief, rng, self.fresh)
             new_reaches = [_dyadic(r) for r in scaled_reaches(priors)]
+        elif self.root_sampling == 'carry-weighted' and getattr(belief, 'weights', None) is not None:
+            # The model picks WHICH states top up the tree; every new root keeps
+            # the paper's reach 1, so Resolve/Maxmargin's guarantee is unchanged.
+            need = max(0, min(self.min_roots, possible)-covered)
+            sampled, _ = belief.sample_roots_weighted(rng, need, represented)
+            priors, new_reaches = None, [(1, 0)]*len(sampled)
+            weighted_topup = len(sampled)
         else:
             need = max(0, min(self.min_roots, possible)-covered)
             sampled = belief.sample_roots(rng, need, represented)
@@ -487,6 +499,8 @@ class IncrementalChessSession:
         marks.append(('sample', time.monotonic()))
         self._coverage = dict(retained_histories=len(current), retained_records=len(represented),
                               covered_states=covered)
+        if self.root_sampling == 'carry-weighted':
+            self._coverage.update(weighted_topup=weighted_topup)
         new_roots, new_infos = [], []
         for i, original in enumerate(sampled):
             record = _singleton(original)

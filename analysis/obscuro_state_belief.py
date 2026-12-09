@@ -428,6 +428,18 @@ class NativeStateBelief:
             out.append(self.record(j))
         return out
 
+    def sample_roots_weighted(self, rng, need, represented):
+        """(records, priors): the C.1 top-up drawn half by opponent-model
+        weight, half uniformly, from states the retained tree does not cover."""
+        from analysis.obscuro_root_sampling import sample_topup_indices
+        weights = self.weights
+        if weights is None:
+            return self.sample_roots(rng, need, represented), None
+        excluded = {i for r in represented
+                    if (i := self._native.index_of(r.fen, list(relevant_positions(r)))) is not None}
+        indices, priors = sample_topup_indices(rng, self.size, need, excluded, weights)
+        return [self.record(j) for j in indices], priors
+
     # Sampled-belief recovery: the last exact belief before the first cap
     # overflow and the transitions since (set on beliefs derived from it).
     anchor = None

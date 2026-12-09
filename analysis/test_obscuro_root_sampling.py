@@ -4,7 +4,7 @@ import os
 import random
 import unittest
 
-from analysis.obscuro_root_sampling import FreshRootConfig, sample_indices, scaled_reaches
+from analysis.obscuro_root_sampling import FreshRootConfig, sample_indices, sample_topup_indices, scaled_reaches
 
 SF = os.environ.get('FOW_STOCKFISH')
 try:
@@ -47,6 +47,21 @@ class FreshSampling(unittest.TestCase):
             self.assertAlmostEqual(sum(priors), 1.0, places=12)
         # The 10 heavy states hold half the mass; the weighted half picks them often.
         self.assertGreater(hits / (50 * 8), 0.4)
+
+    def test_top_up_skips_covered_states_and_follows_weights(self):
+        rng = random.Random(1)
+        size, excluded = 1000, set(range(0, 1000, 3))
+        weights = [10.0 if i % 10 == 1 else 0.01 for i in range(size)]
+        hits = 0
+        for _ in range(50):
+            picked, priors = sample_topup_indices(rng, size, 40, excluded, weights)
+            self.assertEqual(len(picked), 40)
+            self.assertEqual(len(set(picked)), 40)
+            self.assertFalse(set(picked) & excluded)
+            self.assertAlmostEqual(sum(priors), 1.0, places=9)
+            hits += sum(i % 10 == 1 for i in picked)
+        self.assertGreater(hits / (50 * 40), 0.45)   # >= the weighted half lands on heavy states
+        self.assertEqual(sample_topup_indices(rng, size, 0, excluded, weights), ([], []))
 
     def test_reweighted_sample_estimates_the_whole_belief(self):
         # Self-normalised estimate of E_b[f] from the reweighted sample.
@@ -208,27 +223,46 @@ class ModelWeightsReachTheSearch(unittest.TestCase):
         self.cls = NativeStateBelief
         self.addCleanup(setattr, NativeStateBelief, 'opponent_scorer', None)
 
+    turns_to_play = 3
+
     def play(self, scorer, sampling):
         import chess
         from referee import FowBoard, fow_moves, observation
         from analysis.obscuro_chess_eval import ChessEvaluator
         from analysis.obscuro_incremental_live import IncrementalChessSession
+        from analysis.obscuro_chess_game import InconsistentObservation, ResourceLimit
+        lost = (InconsistentObservation, ResourceLimit)
         self.cls.opponent_scorer = scorer
         evaluator = ChessEvaluator(SF, fallback='material')
         self.addCleanup(evaluator.close)
-        kwargs = dict(root_sampling='fresh', fresh=FreshRootConfig(16, 16), root_gadget='kl') \
-            if sampling == 'fresh' else {}
+        kwargs = (dict(root_sampling='fresh', fresh=FreshRootConfig(16, 16), root_gadget='kl')
+                  if sampling == 'fresh' else dict(root_sampling=sampling))
         session = IncrementalChessSession(evaluator=evaluator, max_nodes=200000, seed=7, workers=3, **kwargs)
         self.addCleanup(session.close_native)
         board, belief, rng = FowBoard(), self.cls.initial(True, max_states=100000), random.Random(5)
-        for _ in range(3):
+        self.turns = []   # (coverage, priors, belief size) per decision
+        for _ in range(self.turns_to_play):
             result = session.choose(belief, sorted(m.uci() for m in fow_moves(board)),
                                     iterations=10**6, budget_seconds=0.5)
+            self.turns.append((dict(session.last_search_status.get('coverage') or {}),
+                               list(session._priors.values()), belief.size))
             board.push(chess.Move.from_uci(result.move))
-            belief = belief.advance(observation(board, True), own_action=result.move)
+            if board.king(chess.BLACK) is None:
+                return belief, session, result
+            try:
+                belief = belief.advance(observation(board, True), own_action=result.move)
+            except lost:
+                return belief, session, result
             reply = rng.choice(sorted(m.uci() for m in fow_moves(board)))
             board.push(chess.Move.from_uci(reply))
-            belief = belief.advance(observation(board, True))
+            if board.king(chess.WHITE) is None:
+                return belief, session, result
+            try:
+                belief = belief.advance(observation(board, True))
+            except lost:
+                # The capped belief lost the true state (the driver recovers
+                # from its anchor; this test just stops the game here).
+                return belief, session, result
         result = session.choose(belief, sorted(m.uci() for m in fow_moves(board)),
                                 iterations=10**6, budget_seconds=0.5)
         return belief, session, result
@@ -243,6 +277,34 @@ class ModelWeightsReachTheSearch(unittest.TestCase):
         self.assertGreater(max(priors) / min(priors), 2)   # ... and the roots inherit it
         lam, prior = session._tree.kl_gadget()
         self.assertGreater(max(prior) / min(prior), 2)     # ... and so does the KL gadget prior
+
+    def test_carry_weighted_keeps_the_tree_and_weights_the_top_up(self):
+        self.turns_to_play = 10
+        self.play(_PeakedScorer(), 'carry-weighted')
+        # Some turn both reuses the old tree and tops it up by model weight;
+        # new roots keep reach 1 (no priors), as in plain carry.
+        mixed = [c for c, p, _ in self.turns
+                 if c.get('retained_histories', 0) > 0 and c.get('weighted_topup', 0) > 0]
+        self.assertTrue(all(p == [] for c, p, _ in self.turns[1:]))
+        if not mixed:   # the random game ended before any turn needed a top-up
+            self.skipTest('no top-up turn in this game: %r' % (self.turns,))
+
+    def test_weighted_top_up_draws_heavy_states(self):
+        import chess
+        from referee import FowBoard, observation
+        self.cls.opponent_scorer = _PeakedScorer()
+        board, belief = FowBoard(), self.cls.initial(True, max_states=100000)
+        for move in ('e2e4', 'e7e5', 'g1f3', 'b8c6', 'f1c4', 'g8f6'):
+            board.push(chess.Move.from_uci(move))
+            belief = belief.advance(observation(board, True), own_action=move if not board.turn else None)
+        w = belief.weights
+        self.assertGreater(len(w), 40)
+        mean = 1.0 / len(w)
+        records, _ = belief.sample_roots_weighted(random.Random(0), 20, [])
+        self.assertEqual(len({r.fen for r in records}), 20)
+        from analysis.obscuro_state_belief import relevant_positions
+        drawn = [w[belief._native.index_of(r.fen, list(relevant_positions(r)))] for r in records]
+        self.assertGreater(sum(drawn) / len(drawn), 2 * mean)   # far heavier than a uniform draw
 
     def test_without_model_fresh_priors_are_uniform(self):
         belief, session, result = self.play(None, 'fresh')

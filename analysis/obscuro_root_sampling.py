@@ -123,6 +123,26 @@ def sample_indices(rng, size, config, weights=None):
     return chosen, [r / norm for r in raw]
 
 
+def sample_topup_indices(rng, size, need, excluded, weights):
+    """Carry-weighted C.1 top-up: (indices, priors) for ``need`` states not in
+    ``excluded``, half drawn by belief weight and half uniformly (the fresh
+    64+64 rule on the states the retained tree does not cover). Priors are the
+    same balance-heuristic reweighting as fresh roots, over this draw."""
+    if need <= 0:
+        return [], []
+    skip = set(excluded)
+    available = [i for i in range(size) if i not in skip]
+    if not available:
+        return [], []
+    sub = [weights[i] for i in available]
+    if not sum(sub) > 0:
+        sub = [1.0] * len(available)
+    take = min(need, len(available))
+    config = FreshRootConfig(take // 2 + take % 2, take // 2)
+    picked, priors = sample_indices(rng, len(available), config, sub)
+    return [available[j] for j in picked], priors
+
+
 def sample_fresh_roots(belief, rng, config):
     """(records, priors) drawn from the belief, nothing inherited."""
     size = belief_size(belief)
@@ -140,8 +160,10 @@ def scaled_reaches(priors):
 
 def add_root_arguments(parser, *, sampling='carry', gadget='resolve-maxmargin'):
     """CLI flags shared by the Obscuro drivers."""
-    parser.add_argument('--root-sampling', choices=('carry', 'fresh'), default=sampling,
+    parser.add_argument('--root-sampling', choices=('carry', 'carry-weighted', 'fresh'), default=sampling,
                         help="carry: paper C.1 (retained subtree + uniform top-up to --min-roots); "
+                             "carry-weighted: the same, but half the top-up is drawn by belief weight "
+                             "(reach stays 1); "
                              "fresh: new roots every move, nothing inherited (default: %(default)s)")
     parser.add_argument('--fresh-weighted', type=int, default=64,
                         help='fresh roots drawn by belief weight (default: %(default)s)')

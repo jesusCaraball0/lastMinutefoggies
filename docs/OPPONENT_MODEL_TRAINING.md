@@ -320,6 +320,20 @@ Three levels, in order:
   swap in big_v2 if its val nll beats 1.910; ~60 games narrows the interval
   to about ±90 Elo.
 
+### 2026-12-09: first belief test (big_v1, 4 replayed match games)
+
+- Replayed 4 of the day's match games through the belief with big_v1
+  (floor 0.02) and measured the weight on the true hidden board.
+- Mean log-lift **+2.4** over the truth's uniform share (median 10.5x);
+  truth favoured at 86% of checkpoints; on average in the top 9% of states by
+  weight; never pruned.
+- In beliefs > 64 states (median 593), the truth was in the fresh 64w+64u
+  root sample **87%** of the time vs **36%** for uniform sampling.
+- Cost: in a smoke game the belief reached ~335k states and the model step
+  took 2.4–3 s per opponent move. Choosing the top 256 still touches every
+  state, so cost grows with belief size; worth optimising before shipping.
+- Floor ε is still untuned: sweep 0 / 0.005 / 0.02 / 0.05 / 0.1 on this test.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

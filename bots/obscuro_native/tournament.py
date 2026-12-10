@@ -229,7 +229,8 @@ def parse_args(argv=None):
     p.add_argument('--network', type=Path, default=None,
                    help='SF14 network; default: next to the binary')
     p.add_argument('--seed', type=int, default=None, help='default: OS entropy')
-    p.add_argument('--search-seconds', type=float, default=5.0)
+    p.add_argument('--search-seconds', type=float, default=7.0,
+                   help='fixed plan: cap per move (5.0 until 2026-12-10, when games ended with ~67 s unused)')
     p.add_argument('--time-plan', choices=('fixed', 'adaptive'), default='fixed',
                    help='fixed: clock/20 capped at --search-seconds; adaptive: spread the clock above '
                         '--time-reserve over the moves left, more on critical moves, capped at --search-cap')

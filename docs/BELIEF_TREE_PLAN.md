@@ -160,3 +160,54 @@ All belief tests pass with the new engine: `analysis/test_obscuro_native_belief.
 Not done here: raising the state cap (now ~1.1 KB of RSS per capped state
 at the peak, so the 0.5 GiB budget is still about right for the transient
 step) and a smaller `Pos` (72-byte board + clocks).
+
+## Measured in play (2026-12-10)
+
+Match: the new build (prefetch fix + in-place top-512 queries + filter for
+our move + tree; big_v2 int8, default fixed time plan) against the previous
+upload (local `obscuro-v7` = arena v5), 20 colour-paired games at 180+2 on
+the MacBook, one game at a time (no CPU pinning on macOS),
+`out/experiments/tree-belief-vs-v7-20261210`:
+
+**14 wins, 0 draws, 6 losses: 70%, about +147 Elo (95% interval 48-92%,
+about -12 to +416 Elo).** 7/10 as white, 7/10 as black. No search failures,
+no fallbacks, no time losses (all games ended by king capture).
+
+Per-move telemetry (`/tmp/obscuro-*.jsonl`), new build vs the previous
+upload in that match, and the model version before this work (old belief
+code, big_v2, from the time-plan A/B's A side: 12 games, so its budgets
+follow the adaptive plan):
+
+| per move | new | previous upload (v7) | model version before |
+|---|---|---|---|
+| belief time on our clock, beliefs >= 100k states (median / max) | **0.21 s / 1.5 s** | 1.07 s / 3.0 s | 1.90 s / 7.4 s |
+| belief time on our clock, all moves (mean) | 0.06 s | 0.09 s | 0.25 s |
+| Stockfish leaf evaluations per move (median) | 25.5k | 24.6k | 25.2k |
+| ... with beliefs >= 100k states (median) | 5.9k | 14.4k | 5.8k |
+| search tree size (`model_nodes`, median) | 1.05M | 0.98M | 1.02M |
+| process RSS at the move (median) | 1.89 GB | 1.77 GB | 1.62 GB |
+| peak RSS per game (median) | 2.66 GB | 2.40 GB | 2.64 GB |
+| clock left at game end (median) | 67 s | 64 s | 34 s (adaptive plan) |
+| moves without search | 0 / 854 | 0 / 858 | 3 / 477 |
+
+What this says:
+
+* Belief work on our clock at large beliefs is ~9x smaller than the model
+  version before (0.21 s vs 1.90 s median) and 5x smaller than v7, which has
+  no model at all. That time goes back to search; the worst belief turn fell
+  from 7.4 s to 1.5 s.
+* In these games the belief rarely sits at the cap (states >= 100k on ~10% of
+  moves), so process memory is dominated by the search tree (up to 1.5M
+  nodes), not the belief: peak RSS per game did not drop. The memory gain
+  shows on long capped stretches (the zebrbf27 replay above: 2.1 GB -> 520 MB
+  for the belief), which is where the arena's slow turns and memory trims
+  came from.
+* Search volume per move is unchanged overall (same budget, ~25k leaves).
+  At large beliefs the model version searches fewer leaves than v7 (5.9k vs
+  14.4k) both before and after this work: its time there goes to the search
+  tree's turn setup, not the belief. Next item.
+* Outliers: 6 of 854 moves took 10-25 s, all in the search tree's
+  `next_turn` (prepare phase 10-24 s, `prep_next_turn` 7-13 s, at 2k-372k
+  states), not in the belief; the worst at 59 s on the clock. v7's worst move
+  was 6.5 s. `ObscuroTree.next_turn` is not bounded by the move budget: fix
+  before relying on the clock margin.

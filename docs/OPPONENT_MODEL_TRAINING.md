@@ -465,6 +465,19 @@ Three levels, in order:
   so this is general search quality, not that leak. Test: `./ab "--time-plan
   adaptive"` (model version with vs without it, 20 games at 180+2).
 
+### 2026-12-10: big_v3 (fine-tune of big_v2, `./tr`, 9 h)
+
+- `--init big_v2/best.pt`, halved LRs (Muon 0.0025, Adam 3.75e-5), same
+  cache. Best at the last check (step 97,718).
+- **Val 1.75, test 1.76** (big_v2 val 1.794, big_v1 1.910); **test top-1 46%,
+  top-5 81%** (big_v1 42.7% / 77.6%). Train ~1.69.
+- Diminishing returns: v1→v2 −0.116 val nll, v2→v3 −0.044. The train/val
+  gap grew from ~0.03 (v1) to ~0.06: the same games have now been seen ~6
+  times, so further passes start to memorize. "Best = last step" is expected
+  with a cosine schedule that ends at the last step, not proof of more to gain.
+- Next lever is more data (games played since the Dec 8 download) rather
+  than another pass over the same data.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

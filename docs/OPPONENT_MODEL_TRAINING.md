@@ -398,6 +398,22 @@ Three levels, in order:
 - Old carry-weighted roster pins `--root-gadget resolve-maxmargin` so it means
   what it did. New roster: `carry-weighted-kl-model-vs-deployed-mac.json`.
 
+### 2026-12-10: big_v2 finished; `./mm` runs the model-version match on a Mac
+
+- big_v2 (continuation of big_v1): best at step 96000, essentially the last
+  step; quick val nll ~1.77 (big_v1 1.910), train ≈ val and still falling.
+- The MacBook model-version match was cancelled after game 1 (0–1, a clean
+  small-belief game) to rerun it on the mini with big_v2.
+- `./mm [best.pt]` (default out/opponent/big_v2/best.pt): sets up what's missing
+  (fow_rust, Stockfish 14, onnxruntime), exports int8, runs
+  `python -m opponent_model.kl_check` (builds the session through the
+  driver's own `parse_args`, plays 8 moves with the real model, fails unless
+  every move after the first uses the KL gadget at λ 0.15 with one belief-mass
+  prior per root group and none unmatched), then plays 10 colour-paired
+  pairs at 180+2 (resumable) and counts belief-prior KL moves in telemetry.
+- Checked here with a random 2-layer model: priors track belief weights
+  (max/min 3 to 1.2e4 as the belief grows), 0 unmatched groups.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

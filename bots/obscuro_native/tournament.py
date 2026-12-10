@@ -130,7 +130,7 @@ def advance_all(holder, queued):
         queued.pop(0)
 
 
-def main(argv=None):
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--stockfish', type=Path, default=ROOT / 'bin/stockfish')
     p.add_argument('--network', type=Path, default=None,
@@ -181,6 +181,11 @@ def main(argv=None):
         # Plain carry samples uniformly, so the model would cost time and change nothing.
         p.error('--opponent-model needs --root-sampling carry-weighted or fresh '
                 '(plain carry never reads belief weights)')
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), 'little')
     rng = random.Random(seed ^ 0x5eed)
 

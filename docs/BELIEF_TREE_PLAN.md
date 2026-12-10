@@ -122,3 +122,41 @@ FEN string per candidate and a path copy per child.
 * 20 colour-paired games at 180+2 against the previous upload (arena v5 =
   local `obscuro-v7`), per AGENTS.md tournament conditions as far as the
   MacBook allows.
+
+## Result (implemented 2026-12-10)
+
+Same replay of zebrbf27 (no model), the same 467k cap:
+
+| ply | states | RSS before | RSS tree | nodes (tree) | step before | step tree |
+|---|---|---|---|---|---|---|
+| 43 | ~345-350k | 575 MB | 298 MB | 411k | 0.39 s | 0.15 s |
+| 49 | ~368k | 1,188 MB | 522 MB | 479k | 0.47 s | 0.22 s |
+| 61 | ~2.3k | 1,686 MB | 522 MB | 17k | | |
+| 69 | ~361k | 1,974 MB | 524 MB | 474k | 0.50 s | 0.22 s |
+| 75 | ~75k | 2,093 MB | 524 MB | 265k | 0.55 s | 0.34 s |
+
+RSS now stops at the high-water mark of one capped step (~520 MB with the
+transient merge map) instead of growing all game; nodes stay at 1.1-1.3 per
+state. w5ougbj2 and qn7sw9o4: 490 MB and 670 MB peak (before: 1.85 GB by ply
+26, 1.37 GB by ply 21). Belief sizes match the old engine up to subsampling
+(which states a capped step keeps depends on internal order, which changed).
+
+With the opponent model (big_v2 int8) and the in-place prefetch, the belief
+time on our clock over the whole zebrbf27 game (`steps.py`): 53.2 s (arena
+v7 code) -> 25.6 s (no wasted step) -> 20.9 s (in-place prefetch) -> **11.2 s**
+(tree); the slowest ply 5.4 s -> 1.8 s.
+
+Merge identity uses 64-bit hashes of the repetition positions (the position
+itself is compared exactly); a collision would need two histories with the
+same position whose repetition sets differ only in colliding keys.
+
+All belief tests pass with the new engine: `analysis/test_obscuro_native_belief.py`
+(differential vs the Python reference), `test_obscuro_state_belief.py`,
+`test_obscuro_belief_cap.py`, `opponent_model/test_belief.py`,
+`test_obscuro_native_tree.py`, `test_obscuro_root_sampling.py`,
+`test_obscuro_incremental_live.py`, `test_obscuro_perf_equivalence.py`,
+`bots/obscuro_native` tests.
+
+Not done here: raising the state cap (now ~1.1 KB of RSS per capped state
+at the peak, so the 0.5 GiB budget is still about right for the transient
+step) and a smaller `Pos` (72-byte board + clocks).

@@ -24,7 +24,7 @@ export PYTHONPATH="$ROOT/vendor/misty/src:$ROOT" FOW_STOCKFISH="$SF"
 
 echo "== setup"
 python -c "import onnxruntime, onnx" 2>/dev/null || pip install -q onnxruntime onnx
-python -c "import fow_rust as f; f.ObscuroTree.set_kl_gadget; f.CourseStateBelief.opponent_queries; f.CourseStateBelief.internal_logw; f.CourseStateBelief.advance_own_unfiltered; f.CourseStateBelief.opponent_queries_after" 2>/dev/null || {
+python -c "import fow_rust as f; f.ObscuroTree.set_kl_gadget; f.CourseStateBelief.opponent_queries; f.CourseStateBelief.internal_logw; f.CourseStateBelief.advance_own_unfiltered; f.CourseStateBelief.opponent_queries_after; f.CourseStateBelief.filter" 2>/dev/null || {
     echo "building the Rust engine (a few minutes)"
     command -v cargo >/dev/null || { echo "needs the Rust toolchain (rustup.rs), then run ./mm again"; exit 1; }
     python -c "import maturin" 2>/dev/null || pip install -q maturin

@@ -497,6 +497,23 @@ Three levels, in order:
   game 25.6 -> 20.9 s; plies 44-52 now 0.8-1.8 s (were 3.8-5.4 s before
   these fixes).
 
+### 2026-12-10: filter instead of recompute for our move
+
+The arena sends the view after our move only with the opponent's reply, so
+our move's belief step used to run on our clock. Now, after the prefetch has
+scored its queries and while the opponent still thinks,
+`NativeStateBelief.prepare_own(move)` applies our move to every state
+(`advance_own_unfiltered`), and the next `advance` with that move only keeps
+the successors matching the view (`CourseStateBelief.filter`). Equal to the
+step, because the step's merge does not depend on the view
+(`PreparedOwnMove` tests compare records). Scoring goes first: it saves more
+of our clock per second (in the zebrbf27 replay, preparing before scoring
+removed the own step, 2.7 s over the game, but left model time on our clock
+going 3.8 s -> 7.9 s). With scoring first, 13-14 of 36 own steps were
+filtered. The prepared belief is a second copy of the belief until the reply;
+with the per-state path copies of this engine that is up to ~1 GB at the cap,
+which the history-tree rewrite (docs/BELIEF_TREE_PLAN.md) removes.
+
 ### 2026-12-10: adaptive time plan (`--time-plan adaptive`, off by default)
 
 - v5 losses ended with a median 56 s unused; v9's smoke game with 67 s. The

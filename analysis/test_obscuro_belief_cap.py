@@ -115,3 +115,41 @@ class InPlacePrefetchQueries(unittest.TestCase):
         # The heaviest state's query comes first in both.
         self.assertEqual(key(top[0]), key(full[0]))
         self.assertGreater(logw.max(), logw.min())
+
+
+@unittest.skipUnless(HAVE and hasattr(fow_rust.CourseStateBelief, 'filter'), 'fow_rust with filter needed')
+class PreparedOwnMove(unittest.TestCase):
+    """prepare_own (our move on every state while the opponent thinks) then
+    advance filters by the view: same belief as the plain step."""
+
+    def test_filter_equals_the_step(self):
+        from analysis.obscuro_state_belief import NativeStateBelief
+        board = FowBoard()
+        plain = NativeStateBelief.initial(False, max_states=100000)
+        prepared = NativeStateBelief.initial(False, max_states=100000)
+        used = NativeStateBelief.own_filtered
+        for move in ('h2h3', 'a7a6', 'g2g3', 'b7b6', 'a2a3', 'c7c5', 'b2b4', 'c5b4'):
+            board.push(chess.Move.from_uci(move))
+            ours = board.turn == chess.WHITE   # black's view: we just moved
+            view = observation(board, False)
+            if ours:
+                self.assertIsNotNone(prepared.prepare_own(move))
+            plain = plain.advance(view, own_action=move if ours else None)
+            prepared = prepared.advance(view, own_action=move if ours else None)
+            self.assertEqual(prepared.size, plain.size, move)
+            self.assertEqual([prepared.record(i) for i in range(prepared.size)],
+                             [plain.record(i) for i in range(plain.size)], move)
+        self.assertEqual(NativeStateBelief.own_filtered - used, 4)
+
+    def test_other_move_is_a_plain_step(self):
+        from analysis.obscuro_state_belief import NativeStateBelief
+        board = FowBoard()
+        b = NativeStateBelief.initial(False, max_states=100000)
+        board.push(chess.Move.from_uci('e2e4'))
+        b = b.advance(observation(board, False))
+        b.prepare_own('e7e5')
+        used = NativeStateBelief.own_filtered
+        board.push(chess.Move.from_uci('d7d5'))
+        b = b.advance(observation(board, False), own_action='d7d5')
+        self.assertEqual(NativeStateBelief.own_filtered, used)
+        self.assertGreater(b.size, 0)

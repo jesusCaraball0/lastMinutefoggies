@@ -473,11 +473,27 @@ class NativeStateBelief:
     deadline = None
     # Count of particle repairs in this process (telemetry).
     repairs = 0
+    own_filtered = 0       # own-move steps done by filtering a prepared step
     # Opponent model (opponent_model.scorer.OpponentScorer or None: uniform).
     # When set, each opponent move multiplies every state's weight by
     # π(move | what the opponent saw); see course_belief.rs.
     opponent_scorer = None
     last_model_step = None
+
+    def prepare_own(self, own_action):
+        """Apply our ``own_action`` to every state now, without the view that
+        follows it (the arena sends that only with the opponent's reply), so
+        the next ``advance`` only filters by the view. Run while the opponent
+        thinks; returns the successor count, or None (step over the cap,
+        empty, or an engine without ``filter``)."""
+        self.after_own = None
+        if not hasattr(self._native, 'filter'):
+            return None
+        nxt = self._native.advance_own_unfiltered(own_action)
+        if nxt in ('limit', 'empty'):
+            return None
+        self.after_own = (own_action, nxt)
+        return nxt.size()
 
     def opponent_queries_after(self, own_action, top):
         """The opponent-model queries for the opponent's decision after our
@@ -532,6 +548,14 @@ class NativeStateBelief:
         (``_cap_subset``) sized (from a probe) so its successors fill the cap.
         Large beliefs probe first and subsample up front when the step is
         predicted to overflow. Returns (native or 'empty', sampled)."""
+        after = getattr(self, 'after_own', None)
+        self.after_own = None
+        if own_action is not None and after is not None and after[0] == own_action:
+            # Our move was applied to every state while the opponent thought
+            # (``prepare_own``): keep the successors that match the view
+            # instead of recomputing the step. Same result as the step.
+            NativeStateBelief.own_filtered += 1
+            return after[1].filter(view), False
         n = self.size
         sampling = os.environ.get('OBSCURO_BELIEF_SAMPLE') == '1'   # the arena opts in
         ratio, result = None, 'limit'

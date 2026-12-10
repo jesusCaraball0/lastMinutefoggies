@@ -1229,6 +1229,26 @@ impl CourseStateBelief {
         }))
     }
 
+    /// The states of this belief (built by `advance_own_unfiltered`) whose
+    /// observation is `view`: equal to `advance(view, own_action)` on the
+    /// belief before our move, since the step's merge does not depend on the
+    /// view. "empty" if none.
+    fn filter(&self, py: Python<'_>, view: &str) -> PyResult<Py<PyAny>> {
+        if view.len() != 64 || !view.bytes().all(|c| b"?PNBRQKpnbrqk-".contains(&c)) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Expected the referee's 64-character private observation"));
+        }
+        let persp = self.perspective;
+        let states: Vec<CState> = py.detach(|| self.states.par_iter()
+            .filter(|s| s.pos.observation(persp) == view).cloned().collect());
+        if states.is_empty() {
+            return Ok("empty".into_pyobject(py)?.into_any().unbind());
+        }
+        Ok(Py::new(py, CourseStateBelief {
+            perspective: self.perspective, max_states: self.max_states, turn_white: self.turn_white,
+            states, table: self.table.clone(), order: Default::default() })?.into_any())
+    }
+
     /// Opponent-model log weights in internal order (the order `subsample`
     /// indices use); 0.0 everywhere while the belief is uniform.
     fn internal_logw(&self) -> Vec<f64> {

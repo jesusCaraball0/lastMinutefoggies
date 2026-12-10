@@ -112,6 +112,8 @@ def model_summary(info):
                                                  step.get('cached', 0), step.get('uniform', 0)))
     if info.get('model_batch_seconds') is not None:
         parts.append('batch_s=%.3f' % info['model_batch_seconds'])
+    if prefetch and prefetch.get('own_states') is not None:
+        parts.append('own_pre=%d' % prefetch['own_states'])
     if prefetch and prefetch.get('join_seconds') is not None:
         parts.append('join=%.2f' % prefetch['join_seconds'])
     return (' ' + ' '.join(parts)) if parts else ''
@@ -364,6 +366,12 @@ def main(argv=None):
                 queries = current.opponent_queries_after(move, args.prefetch_top)
                 prefetch['scored'] = scorer.prefetch(queries, stop)
                 prefetch['queries'] = len(queries)
+                # Then, if the opponent is still thinking, our move on every
+                # state (the view comes with the reply): the next belief step
+                # only filters by the view. After the scoring, which saves
+                # more of our clock per second than this does.
+                if not stop.is_set() and hasattr(current, 'prepare_own'):
+                    prefetch['own_states'] = current.prepare_own(move)
             except Exception as error:   # the move's own step scores everything
                 prefetch['error'] = repr(error)
         thread = threading.Thread(target=work, name='model-prefetch', daemon=True)

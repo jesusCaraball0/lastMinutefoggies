@@ -163,7 +163,8 @@ def add_root_arguments(parser, *, sampling='carry', gadget='resolve-maxmargin'):
     parser.add_argument('--root-sampling', choices=('carry', 'carry-weighted', 'fresh'), default=sampling,
                         help="carry: paper C.1 (retained subtree + uniform top-up to --min-roots); "
                              "carry-weighted: the same, but half the top-up is drawn by belief weight "
-                             "(reach stays 1); "
+                             "(reach stays 1) and, with the KL gadget, every root group's KL prior is "
+                             "its belief mass; "
                              "fresh: new roots every move, nothing inherited (default: %(default)s)")
     parser.add_argument('--fresh-weighted', type=int, default=64,
                         help='fresh roots drawn by belief weight (default: %(default)s)')

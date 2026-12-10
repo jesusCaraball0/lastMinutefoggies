@@ -4,10 +4,10 @@ set -eu
 cd "$(dirname "$0")"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 RAYON_NUM_THREADS=2
 # With a bundled opponent model (make_submission.py --opponent-model), weight
-# the belief by it. Only fresh root sampling (64 by weight + 64 uniform) reads
-# the weights, so the model goes with fresh roots and the KL gadget.
+# the belief by it. tournament.py then defaults to the model version: tree
+# reuse + 256 roots, half the top-up by model weight, KL gadget whose prior is
+# each root group's model mass.
 if [ -f models/opponent.onnx ]; then
-    exec python3 -u bots/obscuro_native/tournament.py --opponent-model models/opponent.onnx \
-        --root-sampling fresh --root-gadget kl
+    exec python3 -u bots/obscuro_native/tournament.py --opponent-model models/opponent.onnx
 fi
 exec python3 -u bots/obscuro_native/tournament.py

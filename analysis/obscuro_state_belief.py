@@ -440,6 +440,21 @@ class NativeStateBelief:
         indices, priors = sample_topup_indices(rng, self.size, need, excluded, weights)
         return [self.record(j) for j in indices], priors
 
+    def group_masses(self, groups):
+        """Opponent-model mass of each group of records (a list of record
+        lists): the summed weight of the distinct belief states the group
+        covers, 0.0 when none of its records is in the belief. None while
+        the belief is uniform."""
+        weights = self.weights
+        if weights is None:
+            return None
+        out = []
+        for records in groups:
+            indices = {i for r in records
+                       if (i := self._native.index_of(r.fen, list(relevant_positions(r)))) is not None}
+            out.append(float(sum(weights[i] for i in indices)))
+        return out
+
     # Sampled-belief recovery: the last exact belief before the first cap
     # overflow and the transitions since (set on beliefs derived from it).
     anchor = None

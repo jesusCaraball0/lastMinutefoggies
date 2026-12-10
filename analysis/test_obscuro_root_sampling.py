@@ -236,7 +236,9 @@ class ModelWeightsReachTheSearch(unittest.TestCase):
         evaluator = ChessEvaluator(SF, fallback='material')
         self.addCleanup(evaluator.close)
         kwargs = (dict(root_sampling='fresh', fresh=FreshRootConfig(16, 16), root_gadget='kl')
-                  if sampling == 'fresh' else dict(root_sampling=sampling))
+                  if sampling == 'fresh' else
+                  dict(root_sampling='carry-weighted', root_gadget='kl') if sampling == 'carry-weighted-kl'
+                  else dict(root_sampling=sampling))
         session = IncrementalChessSession(evaluator=evaluator, max_nodes=200000, seed=7, workers=3, **kwargs)
         self.addCleanup(session.close_native)
         board, belief, rng = FowBoard(), self.cls.initial(True, max_states=100000), random.Random(5)
@@ -246,6 +248,8 @@ class ModelWeightsReachTheSearch(unittest.TestCase):
                                     iterations=10**6, budget_seconds=0.5)
             self.turns.append((dict(session.last_search_status.get('coverage') or {}),
                                list(session._priors.values()), belief.size))
+            if getattr(session, "_tree", None) is not None and session._tree.kl_gadget() is not None:
+                self.session_tree_prior = session._tree.kl_gadget()
             board.push(chess.Move.from_uci(result.move))
             if board.king(chess.BLACK) is None:
                 return belief, session, result
@@ -288,6 +292,23 @@ class ModelWeightsReachTheSearch(unittest.TestCase):
         self.assertTrue(all(p == [] for c, p, _ in self.turns[1:]))
         if not mixed:   # the random game ended before any turn needed a top-up
             self.skipTest('no top-up turn in this game: %r' % (self.turns,))
+
+    def test_carry_weighted_kl_prior_follows_belief_for_every_root(self):
+        # Tree reuse + 256 roots, and the KL prior of EVERY root group
+        # (retained and new) is its opponent-model mass in the belief.
+        self.turns_to_play = 6
+        self.play(_PeakedScorer(), 'carry-weighted-kl')
+        weighted = [(c, p) for c, p, _ in self.turns
+                    if c.get('retained_histories', 0) > 0 and len(p) > 1]
+        if not weighted:
+            self.skipTest('game ended before a multi-root turn: %r' % (self.turns,))
+        for c, p in weighted:
+            self.assertEqual(c['belief_prior_groups'], len(p))
+            self.assertEqual(c['belief_prior_unmatched'], 0)
+        self.assertTrue(any(max(p) / min(p) > 2 for _, p in weighted))
+        lam, prior = self.session_tree_prior
+        self.assertAlmostEqual(lam, 0.15)
+        self.assertGreater(len(prior), 1)
 
     def test_weighted_top_up_draws_heavy_states(self):
         import chess

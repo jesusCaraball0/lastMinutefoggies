@@ -374,6 +374,30 @@ Three levels, in order:
   ~0.5 GB less. Matters in the arena too (4 GiB limit, same valve). The
   carry-weighted match was restarted on this version.
 
+### 2026-12-10: the model version = carry-weighted + KL with belief priors
+
+- Why: in carry-weighted with Resolve/Maxmargin every root has reach 1, so the
+  model only picks which states fill the top-up. Measured: no effect on 54% of
+  moves (belief ≤ 256 states), none on 33% (no top-up), ~68 of 256 roots on
+  the other 13%. The search itself never sees the probabilities.
+- Change (part of the new version, not a separate option): with
+  `--opponent-model`, tournament.py now defaults to `--root-sampling
+  carry-weighted --root-gadget kl`. Each root group's KL prior p(J), retained
+  or new, is the summed model weight of the belief states it holds
+  (`NativeStateBelief.group_masses`, `_belief_group_prior`). The model stays
+  outside the search; it only sets this prior. Groups whose states left the
+  belief get the smallest positive mass (telemetry `belief_prior_unmatched`;
+  0 in tests). Tree reuse and 256 roots are unchanged. run.sh passes only
+  `--opponent-model`.
+- Why it should help: KL beat Resolve/Maxmargin by +115 Elo and plain
+  expectation by +66 in the other team's ablation, and only KL turns belief
+  probabilities into search weight. Our fresh+KL tie came despite ~21% fewer
+  nodes; this keeps tree reuse.
+- Scoring can't be skipped: the prior now uses weights even when the belief
+  has ≤ 256 states, and a single-parent belief still splits by π(move).
+- Old carry-weighted roster pins `--root-gadget resolve-maxmargin` so it means
+  what it did. New roster: `carry-weighted-kl-model-vs-deployed-mac.json`.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

@@ -139,7 +139,8 @@ def main(argv=None):
     p.add_argument('--search-seconds', type=float, default=5.0)
     p.add_argument('--workers', type=int, choices=(1, 3), default=3)
     p.add_argument('--min-roots', type=int, default=256)
-    add_root_arguments(p)
+    # Root defaults depend on --opponent-model (resolved after parsing).
+    add_root_arguments(p, sampling=None, gadget=None)
     p.add_argument('--opponent-model', type=Path, default=None,
                    help='opponent-model checkpoint (opponent_model/train.py best.pt): weight belief '
                         'states by pi(opponent move); needs torch. Default: uniform belief')
@@ -169,6 +170,13 @@ def main(argv=None):
     p.add_argument('--telemetry', type=Path, default=None,
                    help='default: /tmp/obscuro-PID.jsonl; "-" disables')
     args = p.parse_args(argv)
+    # The model version: tree reuse + 256 roots, half the top-up drawn by
+    # model weight, and the KL gadget whose prior is every root group's model
+    # mass. Without a model: the deployed paper defaults.
+    if args.root_sampling is None:
+        args.root_sampling = 'carry' if args.opponent_model is None else 'carry-weighted'
+    if args.root_gadget is None:
+        args.root_gadget = 'resolve-maxmargin' if args.opponent_model is None else 'kl'
     if args.opponent_model is not None and args.root_sampling == 'carry':
         # Plain carry samples uniformly, so the model would cost time and change nothing.
         p.error('--opponent-model needs --root-sampling carry-weighted or fresh '

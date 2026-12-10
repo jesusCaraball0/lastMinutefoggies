@@ -1,0 +1,43 @@
+{
+  "_note": "macOS roster (no taskset): one game at a time (--workers 1). The model version as tournament.py defaults it with --opponent-model: tree reuse, 256 roots, half the C.1 top-up drawn by opponent-model weight, and the KL gadget (lambda 0.15) whose prior is every root group's (retained and new) opponent-model mass. Deployed: carry, Resolve/Maxmargin, uniform belief.",
+  "players": [
+    {
+      "label": "model version (carry-weighted, KL prior = model mass per root group) + big_v1 int8 top 256",
+      "type": "command",
+      "argv": [
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "OBSCURO_SF_INPROC=0",
+        "python",
+        "-u",
+        "{root}/bots/obscuro_native/tournament.py",
+        "--stockfish",
+        "{root}/out/external/stockfish14/src/stockfish",
+        "--opponent-model",
+        "{root}/out/opponent/big_v1/opponent_int8.onnx",
+        "--seed",
+        "{seed}",
+        "--telemetry",
+        "-"
+      ]
+    },
+    {
+      "label": "deployed defaults (carry roots, Resolve/Maxmargin, uniform belief)",
+      "type": "command",
+      "argv": [
+        "env",
+        "FOW_REQUIRE_RUST=1",
+        "OBSCURO_SF_INPROC=0",
+        "python",
+        "-u",
+        "{root}/bots/obscuro_native/tournament.py",
+        "--stockfish",
+        "{root}/out/external/stockfish14/src/stockfish",
+        "--seed",
+        "{seed}",
+        "--telemetry",
+        "-"
+      ]
+    }
+  ]
+}

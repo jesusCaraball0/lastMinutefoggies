@@ -329,6 +329,32 @@ class IncrementalChessSession:
         self._tree, self._last_engine, self._last_hist = tree, native.engine, hist
         return status, bool(status['node_limit'])
 
+    def _belief_group_prior(self, belief, old_tree, carried, new_infos, sampled):
+        """KL prior p(J) for carry-weighted + KL: every root group, retained
+        or new, gets the opponent-model mass of the belief states it holds.
+        The model stays outside the search; it only sets this prior. Groups
+        whose states fell out of the belief get the smallest positive mass.
+        None (resolve prior) while the belief is uniform."""
+        masses = getattr(belief, 'group_masses', None)
+        if masses is None or getattr(belief, 'weights', None) is None:
+            return None
+        from analysis.obscuro_state_belief import _successor_record
+        groups = []
+        for _, chance, _, _ in carried:
+            rows = old_tree.records_of([h for h, _ in chance])
+            groups.append([_successor_record('#', r[0], (), tuple(r[1])) for r in rows if r is not None])
+        groups.extend([record] for record in sampled)
+        mass = masses(groups)
+        if mass is None:
+            return None
+        positive = [m for m in mass if m > 0]
+        if not positive:
+            return None
+        floor = min(positive)
+        keys = [g[0] for g in carried] + list(new_infos)
+        self._coverage.update(belief_prior_groups=len(keys), belief_prior_unmatched=len(mass)-len(positive))
+        return {k: (m if m > 0 else floor) for k, m in zip(keys, mass)}
+
     def _apply_gadget(self, tree, resolve_prior):
         """Switch the tree's root to the KL gadget when configured. Its prior
         p(J) is the fresh sample's belief prior, else (carried groups) the
@@ -533,8 +559,13 @@ class IncrementalChessSession:
         tree = old_tree.next_turn(old_engine, engine, retained_specs, new_specs, perspective,
                                   self.max_nodes, list(select[:624]), select[624])
         retained = tree.node_count-len(new_specs)
-        self._apply_gadget(tree, dict([(g[0], a) for g, a in zip(retained_specs, alphas)]
-                                      + [(spec[6], spec[-1]) for spec in new_specs]))
+        resolve_prior = dict([(g[0], a) for g, a in zip(retained_specs, alphas)]
+                             + [(spec[6], spec[-1]) for spec in new_specs])
+        if self.root_sampling == 'carry-weighted' and self.root_gadget == 'kl':
+            belief_prior = self._belief_group_prior(belief, old_tree, carried, new_infos, sampled)
+            if belief_prior is not None:
+                self._priors = belief_prior
+        self._apply_gadget(tree, resolve_prior)
         marks.append(('next_turn', time.monotonic()))
         del old_tree, old_engine
         marks.append(('free_old', time.monotonic()))

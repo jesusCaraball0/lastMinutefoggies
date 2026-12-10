@@ -130,6 +130,36 @@ def advance_all(holder, queued):
         queued.pop(0)
 
 
+RESCUE_MIN_SECONDS = 2.0
+
+
+def move_ceiling(remaining, emergency):
+    """Seconds this move may take in all (belief, rescue, search): it always
+    leaves half the emergency reserve on the clock. v5 lost 8 games on time
+    at 8-10 s left, when a 3 s belief floor plus a resample could overrun."""
+    return max(0.0, remaining - emergency / 2)
+
+
+def belief_allowance(remaining, emergency, belief_max):
+    """Time for one move's exact belief steps: at most a quarter of the clock
+    above the reserve (at least 1 s), and never more than a third of the ceiling."""
+    return min(belief_max, max(1.0, (remaining - emergency) / 4), move_ceiling(remaining, emergency) / 3)
+
+
+def rescue_allowance(remaining, elapsed, emergency, rescue_max):
+    """Time for an anchor resample after the exact replay overran: a third of
+    what is left above the reserve; below RESCUE_MIN_SECONDS, skip it (None)."""
+    allowance = min(rescue_max, (remaining - elapsed - emergency) / 3)
+    return allowance if allowance >= RESCUE_MIN_SECONDS else None
+
+
+def search_budget(remaining, elapsed, share, search_max, belief_seconds, overrun, emergency):
+    """Search seconds: the usual share less the belief time and the learned
+    overrun (at least 0.3 s), then cut so the move ends inside the ceiling."""
+    usual = max(0.3, min(search_max, share) - belief_seconds - overrun)
+    return min(usual, move_ceiling(remaining, emergency) - elapsed - overrun)
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--stockfish', type=Path, default=ROOT / 'bin/stockfish')
@@ -152,7 +182,7 @@ def parse_args(argv=None):
     p.add_argument('--belief-memory-gb', type=float, default=0.5,
                    help='belief state cap at 1,150 B/state; a step peaks near 2.5 KB/state')
     p.add_argument('--max-nodes', type=int, default=1500000)
-    p.add_argument('--emergency-seconds', type=float, default=8.0,
+    p.add_argument('--emergency-seconds', type=float, default=15.0,
                    help='below this clock, play the fallback move without searching')
     p.add_argument('--margin-seconds', type=float, default=0.35)
     p.add_argument('--max-failures', type=int, default=3)
@@ -296,7 +326,7 @@ def main(argv=None):
                     belief_started = time.monotonic()
                     # A sampled belief's recovery can explode; cap it so it costs
                     # at most the search for the game, not the game on time.
-                    first = max(3.0, min(args.belief_seconds_max, (remaining - args.emergency_seconds) / 4))
+                    first = belief_allowance(remaining, args.emergency_seconds, args.belief_seconds_max)
                     type(belief).deadline = belief_started + first
                     holder = [belief]
                     try:
@@ -311,9 +341,14 @@ def main(argv=None):
                         # Re-derive a sample from the anchor. Near-cap samples
                         # keep the true lineage far more often than small ones
                         # (one stall: exact replay 262 s, this 7-20 s).
-                        left = remaining - (time.monotonic() - started) - args.emergency_seconds
-                        allowance = min(args.belief_rescue_seconds, left / 3)
+                        allowance = rescue_allowance(remaining, time.monotonic() - started,
+                                                     args.emergency_seconds, args.belief_rescue_seconds)
                         info.update(belief_rescue_allowance=allowance)
+                        if allowance is None:
+                            # No time to resample: keep the unapplied steps
+                            # (holder[0] is the belief after the last applied
+                            # one) and retry when the clock allows.
+                            raise SkipSearch('no clock for a belief resample')
                         type(belief).deadline = time.monotonic() + allowance
                         belief = belief.resample(queued, seed=ply, keep=belief.max_states, attempts=1000)
                         queued.clear()
@@ -322,7 +357,9 @@ def main(argv=None):
                     available = remaining - (time.monotonic() - started) - args.margin_seconds
                     share = available / 20 + 0.8 * increment
                     # The belief step is charged to this move's time as well.
-                    budget = max(0.3, min(args.search_seconds, share) - belief_seconds - overrun)
+                    budget = search_budget(remaining, time.monotonic() - started, share,
+                                           args.search_seconds, belief_seconds, overrun,
+                                           args.emergency_seconds)
                     info.update(belief_seconds=belief_seconds, states=belief.size, budget=budget,
                                 opponent_model=type(belief).last_model_step)
                     if available > args.emergency_seconds / 2 and budget > 0.05:

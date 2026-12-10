@@ -85,3 +85,26 @@ def test_memory_guard_plays_fallback_without_disabling_search(tmp_path):
     assert {r['how'] for r in commits} == {'fallback-memory'}
     assert all(r['search_ok'] for r in commits)
     assert commits[-1]['queued'] > 0
+
+
+def test_every_time_allowance_fits_inside_the_clock():
+    # v5 lost 8 arena games on time with 8-10 s left: a 3 s belief floor and a
+    # resample allowed past the reserve. Every part of a move must now fit
+    # inside remaining - emergency / 2, whatever the clock.
+    from bots.obscuro_native.tournament import (
+        belief_allowance, move_ceiling, parse_args, rescue_allowance, search_budget)
+    emergency = parse_args([]).emergency_seconds
+    assert emergency >= 15
+    for remaining in [emergency + d for d in (0.01, 0.5, 1, 2, 5, 10, 40, 160)]:
+        ceiling = move_ceiling(remaining, emergency)
+        belief = belief_allowance(remaining, emergency, 12.0)
+        assert 0 < belief <= ceiling / 3
+        rescue = rescue_allowance(remaining, belief, emergency, 60.0)
+        spent = belief + (rescue or 0)
+        assert spent <= ceiling
+        for overrun in (0.0, 0.25, 2.0):
+            budget = search_budget(remaining, spent, remaining / 20 + 1.6, 5.0, belief, overrun, emergency)
+            assert spent + budget + overrun <= ceiling + 1e-9
+    # Near the reserve there is no time to resample; with a full clock there is.
+    assert rescue_allowance(emergency + 1, 0.5, emergency, 60.0) is None
+    assert rescue_allowance(180, 3, emergency, 60.0) == 54

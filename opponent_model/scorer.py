@@ -19,6 +19,7 @@ a torch checkpoint (training and tests).
 """
 import json
 import math
+import time
 
 import numpy as np
 
@@ -51,6 +52,13 @@ class OpponentScorer:
         # score() takes hits from here and runs the model on the rest.
         self.cache = {}
         self.hits = self.misses = 0
+        # Play-time limit on scoring cache misses: a time.monotonic() deadline
+        # (None: unbounded). Misses past it get uniform odds over their legal
+        # moves, and batch_seconds (the slowest recent batch) predicts whether
+        # the next batch still fits, so a slow machine cannot spend the clock.
+        self.deadline = None
+        self.batch_seconds = 0.0
+        self.uniform = 0
 
     @classmethod
     def load(cls, path, *, mover_white, threads=2, **kwargs):
@@ -107,15 +115,33 @@ class OpponentScorer:
             done = start + self.batch
         return min(done, len(queries))
 
-    def score(self, queries):
+    def score(self, queries, deadline=None):
+        """log π per query: cache hits, then the misses a batch at a time
+        while the batch still fits before ``deadline`` (or ``self.deadline``,
+        whichever is earlier); the rest get uniform odds. Scored misses join
+        the cache, so a retry of the same step (memory-cap subsets, belief
+        recovery) costs nothing."""
         cache = self.cache
         out = [cache.get(self.key(q)) for q in queries]
         missing = [i for i, r in enumerate(out) if r is None]
         self.hits += len(queries) - len(missing)
         self.misses += len(missing)
-        if missing:
-            for i, r in zip(missing, self._score([queries[i] for i in missing])):
-                out[i] = r
+        limits = [d for d in (deadline, self.deadline) if d is not None]
+        limit = min(limits) if limits else None
+        for start in range(0, len(missing), self.batch):
+            if limit is not None and time.monotonic() + self.batch_seconds > limit:
+                break
+            began = time.monotonic()
+            part = missing[start:start + self.batch]
+            for i, r in zip(part, self._score([queries[i] for i in part])):
+                out[i] = cache[self.key(queries[i])] = r
+            took = time.monotonic() - began
+            self.batch_seconds = max(took, 0.8 * self.batch_seconds + 0.2 * took)
+        for i, r in enumerate(out):
+            if r is None:
+                n = len(queries[i][2])
+                out[i] = [-math.log(n)] * n
+                self.uniform += 1
         return out
 
     def _score(self, queries):

@@ -446,6 +446,41 @@ Three levels, in order:
   copies the belief once). Telemetry: `prefetch` (queries, scored, seconds,
   error), `opponent_model.cached`.
 
+### 2026-12-10: slow arena turns at the belief cap (no wasted step, score once, heaviest prefetch first)
+
+- Arena v7 (the big_v2 model build, 52 games): 5.6% of our moves took over
+  10 s (max 19.5 s) against 0.2% for v5 on the arena and 0.3% for the same
+  bot on a MacBook; 15 games had 3+ such moves and scored 20% (the other 37:
+  74%); two time forfeits with ~16 s left. In zebrbf27 plies 43-57 took
+  12-19 s each, then the clock was gone.
+- Replaying zebrbf27 through the deployed belief code (model big_v2, our
+  views and moves; script in the session notes) timed every part of each
+  turn. From ply 44 the belief sits at ~350k of the 467k cap and every
+  opponent step overflows: the full step (opponent queries, model on 256
+  queries, native advance of all 350k) ran only to return 'limit', then the
+  subsample ran it all again; the prefetch was skipped (> 150k states), so
+  none of the 512 model queries were cached; and where the prefetch ran, the
+  opponent often replied (0.1-2 s) before it finished, its queries being in
+  state-index order. Mac, under load: 4.4-5.4 s of belief work per slow turn
+  (model ~2.4 s, native advance 2 x ~0.65 s, own step ~0.6 s).
+- Fixes: (A) `NativeStateBelief._step` probes the step's growth on 256
+  random parents first when the belief is above 1/8 of the cap and
+  subsamples up front when the step is predicted to exceed 0.9 of the cap
+  (`_growth`); a step that still overflows takes the old path. (B)
+  `OpponentScorer.score` keeps scored misses in the cache, so a repeated step
+  in the same move costs nothing, and stops scoring at the belief step's own
+  deadline (uniform odds for the rest); the driver clears the cache when no
+  prefetch ran. (D) `opponent_queries_after` returns queries heaviest first.
+- Same replay, same load, old vs new on-clock belief seconds: ply 42 0.83 ->
+  0.16 (prefetch now covers all 256 queries, was 116), 44 3.79 -> 1.07, 46
+  4.37 -> 1.79, 48 4.93 -> 2.23, 50 4.60 -> 2.07, 52 5.42 -> 2.39, 56 2.70 ->
+  0.53; whole game 53.2 -> 25.6 s. Belief sizes are unchanged (~350k).
+- Telemetry: `opponent_model.uniform`, `prefetch.join_seconds`; the per-move
+  stderr line adds `model=<s>/<queries>(c<cached>,u<uniform>) batch_s join`.
+- Tests: `analysis/test_obscuro_belief_cap.py` (an overflowing step never runs
+  on the full parent set; a fitting step is one full step),
+  `opponent_model/test_scorer_deadline.py`.
+
 ### 2026-12-10: adaptive time plan (`--time-plan adaptive`, off by default)
 
 - v5 losses ended with a median 56 s unused; v9's smoke game with 67 s. The

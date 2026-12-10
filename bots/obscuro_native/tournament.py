@@ -97,8 +97,24 @@ def summary_line(ply, clock, how, wall, info, queued):
               result.get('iterations', '-'), status.get('max_frontier_depth', '-'),
               f(status.get('mean_leaf_frontier_depth'), 1), status.get('sampled_roots', '-'),
               f(info.get('rss_mb'), 0), queued,
-              (' error=' + info['error'][:160]) if info.get('error') else ''),
+              model_summary(info) + ((' error=' + info['error'][:160]) if info.get('error') else '')),
           file=sys.stderr, flush=True)
+
+
+def model_summary(info):
+    """Opponent-model fields of the per-move line: the last model step's
+    seconds on our clock and queries (prefetch-cached / given uniform odds),
+    the scorer's seconds per batch on this machine, the prefetch join wait."""
+    parts = []
+    step, prefetch = info.get('opponent_model'), info.get('prefetch')
+    if step:
+        parts.append('model=%.2fs/%d(c%d,u%d)' % (step.get('seconds', 0), step.get('queries', 0),
+                                                 step.get('cached', 0), step.get('uniform', 0)))
+    if info.get('model_batch_seconds') is not None:
+        parts.append('batch_s=%.3f' % info['model_batch_seconds'])
+    if prefetch and prefetch.get('join_seconds') is not None:
+        parts.append('join=%.2f' % prefetch['join_seconds'])
+    return (' ' + ' '.join(parts)) if parts else ''
 
 
 def trim_evaluator_caches(evaluator, limit):
@@ -348,11 +364,15 @@ def main(argv=None):
         """Stop the prefetch (it finishes at most one batch) and return its stats."""
         thread = prefetch.pop('thread', None)
         if thread is None:
+            scorer = getattr(type(belief), 'opponent_scorer', None)
+            if scorer is not None:
+                scorer.cache = {}   # last move's scores: no use now, and they would pile up
             return None
         prefetch.pop('stop').set()
+        waited = time.monotonic()
         thread.join()
         started = prefetch.pop('started')
-        return dict(prefetch, seconds=time.monotonic() - started)
+        return dict(prefetch, seconds=time.monotonic() - started, join_seconds=time.monotonic() - waited)
 
     send('ready')
 
@@ -448,7 +468,8 @@ def main(argv=None):
                                            search_max, belief_seconds, overrun,
                                            args.emergency_seconds)
                     info.update(belief_seconds=belief_seconds, states=belief.size, budget=budget,
-                                opponent_model=type(belief).last_model_step, prefetch=prefetched)
+                                opponent_model=type(belief).last_model_step, prefetch=prefetched,
+                                model_batch_seconds=getattr(type(belief).opponent_scorer, 'batch_seconds', None))
                     if available > args.emergency_seconds / 2 and budget > 0.05:
                         search_started = time.monotonic()
                         result = session.choose(belief, sorted(legal_uci), iterations=10000000,

@@ -363,10 +363,16 @@ def _advance_scored(native, view, own_action):
     # Only the heaviest states get the model (scorer.top, None: all); the rest
     # get uniform odds over their legal moves.
     rows, queries = native.opponent_queries(scorer.window, getattr(scorer, 'top', None))
-    hits = getattr(scorer, 'hits', 0)
-    logp = scorer.score(queries)   # cache hits from the tournament prefetch are free
+    hits, uniform = getattr(scorer, 'hits', 0), getattr(scorer, 'uniform', 0)
+    # Cache hits from the tournament prefetch are free; misses are scored
+    # until the scorer's own deadline or the belief step's, whichever is first.
+    if NativeStateBelief.deadline is not None and hasattr(scorer, 'deadline'):
+        logp = scorer.score(queries, deadline=NativeStateBelief.deadline)
+    else:
+        logp = scorer.score(queries)
     NativeStateBelief.last_model_step = dict(states=len(rows), queries=len(queries),
                                              cached=getattr(scorer, 'hits', 0) - hits,
+                                             uniform=getattr(scorer, 'uniform', 0) - uniform,
                                              seconds=time.monotonic() - started)
     return native.advance(view, None, rows, [q[2] for q in queries], logp)
 
@@ -484,7 +490,19 @@ class NativeStateBelief:
         nxt = self._native.advance_own_unfiltered(own_action)
         if nxt in ('limit', 'empty'):
             return []
-        return nxt.opponent_queries(scorer.window, top)[1]
+        rows, queries = nxt.opponent_queries(scorer.window, top)
+        if not queries or not hasattr(nxt, 'internal_logw'):
+            return queries
+        # Heaviest query first (by its heaviest state), so a prefetch the
+        # opponent's reply cuts short has scored the queries that matter;
+        # the native order is by state index.
+        import numpy as np
+        rows = np.asarray(rows, dtype=np.int64)
+        logw = np.asarray(nxt.internal_logw())
+        scored = rows != 0xFFFFFFFF
+        best = np.full(len(queries), -np.inf)
+        np.maximum.at(best, rows[scored], logw[scored])
+        return [queries[i] for i in np.argsort(-best, kind='stable')]
 
     @property
     def weights(self):
@@ -498,19 +516,32 @@ class NativeStateBelief:
         if cls.deadline is not None and time.monotonic() > cls.deadline:
             raise ResourceLimit('Belief step exceeded its time allowance')
 
+    # Above this share of the cap, probe the step's growth first: a step
+    # predicted to overflow subsamples its parents before the (scored) full
+    # step instead of after it, which ran the model and the whole native
+    # step once only to throw the result away (arena v7: about half of each
+    # 12-19 s turn at ~350k states).
+    PREDICT_FROM = 0.125
+
     def _step(self, view, own_action, rng):
         """One transition; on the memory cap, advance a subset of parents
         (``_cap_subset``) sized (from a probe) so its successors fill the cap.
-        Returns (native or 'empty', sampled)."""
-        result = _advance_scored(self._native, view, own_action)
-        if result != 'limit':
-            return result, False
-        if os.environ.get('OBSCURO_BELIEF_SAMPLE') != '1':  # the arena opts in
-            raise ResourceLimit('Exact feasible-state limit exceeded; no support truncation performed')
+        Large beliefs probe first and subsample up front when the step is
+        predicted to overflow. Returns (native or 'empty', sampled)."""
         n = self.size
-        probe_n = min(n - 1, 256)
-        probe = self._native.subsample(rng.sample(range(n), probe_n)).advance(view, own_action)
-        ratio = (probe.size() if probe not in ('limit', 'empty') else (self.max_states if probe == 'limit' else 0)) / max(probe_n, 1)
+        sampling = os.environ.get('OBSCURO_BELIEF_SAMPLE') == '1'   # the arena opts in
+        ratio, result = None, 'limit'
+        if sampling and n > self.PREDICT_FROM * self.max_states:
+            ratio = self._growth(view, own_action, rng, n)
+            if ratio * n <= .9 * self.max_states:
+                ratio = None          # predicted to fit: one full step
+        if ratio is None:
+            result = _advance_scored(self._native, view, own_action)
+            if result != 'limit':
+                return result, False
+            if not sampling:
+                raise ResourceLimit('Exact feasible-state limit exceeded; no support truncation performed')
+            ratio = self._growth(view, own_action, rng, n)
         keep = min(n - 1, int(.8 * self.max_states / ratio) if ratio > 0 else n - 1)
         while result == 'limit':
             if keep < 1:
@@ -518,6 +549,16 @@ class NativeStateBelief:
             result = _advance_scored(self._native.subsample(self._cap_subset(rng, n, keep)), view, own_action)
             keep //= 2
         return result, True
+
+    def _growth(self, view, own_action, rng, n):
+        """Successors per parent of this step, from an unscored probe of up to
+        256 random parents (cheap: no model, a few hundred states)."""
+        probe_n = min(n - 1, 256)
+        if probe_n < 1:
+            return float(self.max_states)
+        probe = self._native.subsample(rng.sample(range(n), probe_n)).advance(view, own_action)
+        size = probe.size() if probe not in ('limit', 'empty') else (self.max_states if probe == 'limit' else 0)
+        return size / probe_n
 
     def _cap_subset(self, rng, n, keep):
         """Parents kept at the memory cap (internal indices). Uniform while

@@ -158,3 +158,58 @@ def test_prefetch_scores_the_opponent_reply_ahead_of_time(tmp_path):
     steps = [r['opponent_model'] for r in later if r.get('opponent_model')]
     assert steps and all('cached' in s for s in steps), steps
     assert sum(s['cached'] for s in steps) >= 0.8 * sum(s['queries'] for s in steps), steps
+
+
+def test_adaptive_time_plan_spends_the_clock_without_flagging():
+    """Simulated 180+2 games: every move as critical as allowed (x2) or as
+    cheap as allowed (x0.5); the plan must never drop below the emergency
+    reserve ceiling, and over a typical 40-move game it should leave much less
+    unused clock than the fixed 5 s cap does."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('tournament', DRIVER)
+    t = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(t)
+    emergency, overrun, belief = 15.0, 0.25, 0.3
+
+    def game(plan, factor, moves=90):
+        remaining, low = 180.0, 180.0
+        for n in range(moves):
+            ply = 2 * n
+            if remaining <= emergency:          # the driver plays instant fallback moves here
+                remaining += 2.0 - 0.1
+                low = min(low, remaining)
+                continue
+            available = remaining - 0.35
+            if plan and remaining > 60:
+                share, cap = t.planned_share(available, 2.0, ply, 20.0, factor), 12.0
+            else:
+                share, cap = available / 20 + 1.6, 5.0
+            spent = belief + t.search_budget(remaining, belief, share, cap, belief, overrun, emergency) + overrun
+            remaining = remaining - spent + 2.0
+            low = min(low, remaining)
+        return remaining, low
+
+    for factor in (0.5, 1.0, 2.0):
+        end, low = game(True, factor)
+        assert low > emergency / 2, (factor, low)     # the hard per-move ceiling holds
+    _, fixed_low = game(False, 1.0)
+    assert game(True, 1.0)[1] >= fixed_low - 1.0       # no closer to flagging than today
+    fixed_end, _ = game(False, 1.0, moves=40)
+    plan_end, _ = game(True, 1.0, moves=40)
+    assert plan_end < fixed_end - 15, (plan_end, fixed_end)   # spends what fixed leaves unused
+
+
+def test_criticality_rewards_heavy_captures_and_king_danger():
+    import importlib.util
+    import chess
+    spec = importlib.util.spec_from_file_location('tournament', DRIVER)
+    t = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(t)
+    quiet = chess.Board('4k3/8/8/8/8/8/8/R3K3 w - - 0 1')
+    capture = chess.Board('4k3/8/8/8/8/8/8/r2QK3 w - - 0 1')
+    check = chess.Board('4k3/8/8/8/8/8/4r3/R3K3 w - - 0 1')
+    f = lambda b, ply=20: t.move_criticality(b, list(b.legal_moves), chess.WHITE, ply, 100)[0]
+    assert f(quiet) == 1.0
+    assert f(capture) == 1.5
+    assert f(check) > 1.5
+    assert f(quiet, ply=2) == 0.6

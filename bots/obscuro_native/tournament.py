@@ -154,6 +154,40 @@ def rescue_allowance(remaining, elapsed, emergency, rescue_max):
     return allowance if allowance >= RESCUE_MIN_SECONDS else None
 
 
+def move_criticality(board, legal, side, ply, belief_size):
+    """(factor, reasons): how much of the planned share this move deserves,
+    from what is known before searching. Captures by a queen or rook (where
+    v5 lost most material into the fog) and a king attacked by a visible piece
+    get more; the opening gets less. Clamped to [0.5, 2]."""
+    factor, reasons = 1.0, []
+    captures = [m for m in legal if board.is_capture(m)]
+    if any(board.piece_type_at(m.from_square) in (chess.QUEEN, chess.ROOK) for m in captures):
+        factor *= 1.5
+        reasons.append('heavy-capture')
+    elif captures:
+        factor *= 1.2
+        reasons.append('capture')
+    king = board.king(side)
+    if king is not None and board.is_attacked_by(not side, king):
+        factor *= 1.5
+        reasons.append('king-attacked')
+    if belief_size > 20000:
+        factor *= 1.2
+        reasons.append('big-belief')
+    if ply < 8:
+        factor *= 0.6
+        reasons.append('opening')
+    return min(2.0, max(0.5, factor)), reasons
+
+
+def planned_share(remaining, increment, ply, reserve, factor):
+    """Time plan: spread the clock above ``reserve`` over the moves likely
+    left (at least 10; ~38 of ours in a typical game) plus most of the
+    increment, scaled by the move's criticality."""
+    left = max(10, 38 - ply // 2)
+    return max(0.5, ((remaining - reserve) / left + 0.8 * increment) * factor)
+
+
 def search_budget(remaining, elapsed, share, search_max, belief_seconds, overrun, emergency):
     """Search seconds: the usual share less the belief time and the learned
     overrun (at least 0.3 s), then cut so the move ends inside the ceiling."""
@@ -168,6 +202,13 @@ def parse_args(argv=None):
                    help='SF14 network; default: next to the binary')
     p.add_argument('--seed', type=int, default=None, help='default: OS entropy')
     p.add_argument('--search-seconds', type=float, default=5.0)
+    p.add_argument('--time-plan', choices=('fixed', 'adaptive'), default='fixed',
+                   help='fixed: clock/20 capped at --search-seconds; adaptive: spread the clock above '
+                        '--time-reserve over the moves left, more on critical moves, capped at --search-cap')
+    p.add_argument('--search-cap', type=float, default=12.0)
+    p.add_argument('--time-reserve', type=float, default=20.0)
+    p.add_argument('--plan-min-clock', type=float, default=60.0,
+                   help='below this clock the adaptive plan falls back to fixed')
     p.add_argument('--workers', type=int, choices=(1, 3), default=3)
     p.add_argument('--min-roots', type=int, default=256)
     # Root defaults depend on --opponent-model (resolved after parsing).
@@ -272,6 +313,7 @@ def main(argv=None):
                root_sampling=args.root_sampling, fresh=(args.fresh_weighted, args.fresh_uniform),
                root_gadget=args.root_gadget, kl_lambda=args.kl_lambda,
                max_states=max_states, max_nodes=args.max_nodes, search_seconds=args.search_seconds,
+               time_plan=args.time_plan, search_cap=args.search_cap, time_reserve=args.time_reserve,
                evaluator=evaluator.identity(), python=sys.version.split()[0],
                rayon=os.environ.get('RAYON_NUM_THREADS'))
     except Exception as error:
@@ -344,8 +386,8 @@ def main(argv=None):
             if tracker.current is None:
                 warn('clock prompt before any observation')
                 continue
-            legal = candidates(tracker.current, side, tracker.rights, tracker.previous,
-                               apply_king_safety=False)[1]
+            view_board, legal = candidates(tracker.current, side, tracker.rights, tracker.previous,
+                                           apply_king_safety=False)
             legal_uci = {m.uci() for m in legal}
             chosen, how, info = None, 'fallback', {}
             prefetched = finish_prefetch()
@@ -395,10 +437,15 @@ def main(argv=None):
                         info.update(belief_recovery_seconds=time.monotonic() - belief_started)
                     belief_seconds = time.monotonic() - belief_started
                     available = remaining - (time.monotonic() - started) - args.margin_seconds
-                    share = available / 20 + 0.8 * increment
+                    share, search_max = available / 20 + 0.8 * increment, args.search_seconds
+                    if args.time_plan == 'adaptive' and remaining > args.plan_min_clock:
+                        factor, reasons = move_criticality(view_board, legal, side, ply, belief.size)
+                        share = planned_share(available, increment, ply, args.time_reserve, factor)
+                        search_max = args.search_cap
+                        info.update(time_plan=dict(factor=factor, reasons=reasons, share=share))
                     # The belief step is charged to this move's time as well.
                     budget = search_budget(remaining, time.monotonic() - started, share,
-                                           args.search_seconds, belief_seconds, overrun,
+                                           search_max, belief_seconds, overrun,
                                            args.emergency_seconds)
                     info.update(belief_seconds=belief_seconds, states=belief.size, budget=budget,
                                 opponent_model=type(belief).last_model_step, prefetch=prefetched)

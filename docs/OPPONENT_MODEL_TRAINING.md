@@ -446,6 +446,25 @@ Three levels, in order:
   copies the belief once). Telemetry: `prefetch` (queries, scored, seconds,
   error), `opponent_model.cached`.
 
+### 2026-12-10: adaptive time plan (`--time-plan adaptive`, off by default)
+
+- v5 losses ended with a median 56 s unused; v9's smoke game with 67 s. The
+  fixed rule is clock/20 + 0.8·inc capped at 5 s, and the cap always binds.
+- Plan: spread (clock − 20 s reserve) over the moves likely left
+  (max(10, 38 − our moves so far)) + 0.8·inc, times a criticality factor
+  from what is known before searching: ×1.5 when a queen or rook can capture
+  (×1.2 any capture), ×1.5 when our king is attacked by a visible piece,
+  ×1.2 above 20k belief states, ×0.6 in the first 4 moves; clamped to
+  [0.5, 2]; search cap 12 s. Below 60 s on the clock it falls back to the
+  fixed rule, and tonight's per-move ceiling (reserve/2) still bounds every
+  move. Telemetry: `time_plan` per move.
+- Simulated 180+2 games: a 40-move game ends ~15+ s closer to the reserve
+  than fixed; never below the ceiling even at ×2 every move; no closer to
+  emergency mode than fixed over 90 moves.
+- Expectation: modest. 10 s did not fix the fog captures (24/38 vs 23/38),
+  so this is general search quality, not that leak. Test: `./ab "--time-plan
+  adaptive"` (model version with vs without it, 20 games at 180+2).
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

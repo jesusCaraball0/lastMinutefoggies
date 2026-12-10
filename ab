@@ -1,0 +1,63 @@
+#!/bin/bash
+# A/B match on a Mac: the model version WITH extra driver flags vs the model
+# version without them (same model, same code otherwise), 20 games at 180+2.
+#
+#   ./ab "--time-plan adaptive"                 # big_v2 int8 model
+#   ./ab "--time-plan adaptive" path/to/x.onnx  # another int8 model
+#
+# Run ./mm once first on this machine (it builds the engine and Stockfish).
+# Resumable: run the same command again to continue. Prints the score and,
+# for the A side, the clock left at the end of each game and its search budgets.
+set -euo pipefail
+cd "$(dirname "$0")"
+ROOT=$PWD
+FLAGS=${1:?usage: ./ab "<extra tournament.py flags>" [model.onnx]}
+MODEL=${2:-out/opponent/big_v2/opponent_int8.onnx}
+[ -f "$MODEL" ] || { echo "no model at $MODEL"; exit 1; }
+MODEL=$(cd "$(dirname "$MODEL")" && pwd)/$(basename "$MODEL")
+TAG=$(echo "$FLAGS" | tr -c 'a-zA-Z0-9.' '-' | sed 's/--*/-/g; s/^-//; s/-$//')
+OUT=out/experiments/ab-$TAG
+SF=$ROOT/out/external/stockfish14/src/stockfish
+source .venv/bin/activate
+export PYTHONPATH="$ROOT/vendor/misty/src:$ROOT" FOW_STOCKFISH="$SF"
+python -c "import fow_rust as f; f.CourseStateBelief.advance_own_unfiltered" 2>/dev/null \
+    || { echo "engine out of date: run ./mm once first"; exit 1; }
+
+mkdir -p "$OUT"
+python - "$MODEL" "$FLAGS" "$OUT/roster.json" <<'EOF'
+import json, shlex, sys
+model, flags, dst = sys.argv[1:]
+def bot(label, extra):
+    return {"label": label, "type": "command", "argv": [
+        "env", "FOW_REQUIRE_RUST=1", "OBSCURO_SF_INPROC=0", "python", "-u",
+        "{root}/bots/obscuro_native/tournament.py",
+        "--stockfish", "{root}/out/external/stockfish14/src/stockfish", "--seed", "{seed}",
+        "--opponent-model", model] + extra}
+json.dump({"_note": "written by ./ab", "players": [
+    bot("A: model version + " + flags, shlex.split(flags)),          # telemetry in /tmp
+    bot("B: model version", ["--telemetry", "-"]),
+]}, open(dst, "w"), indent=2)
+EOF
+touch "$OUT/.started"
+caffeinate -i python -m experiments.obscuro.match --roster "$OUT/roster.json" --output "$OUT" \
+    --pairs 10 --seed 1 --base-time 180 --increment 2 --workers 1 --resume
+
+echo "== A side: clock at the end of each game, search budget per move"
+python - "$OUT" <<'EOF'
+import json, pathlib, statistics, sys
+since = (pathlib.Path(sys.argv[1]) / ".started").stat().st_mtime
+ends, budgets, fallbacks = [], [], 0
+for f in pathlib.Path("/tmp").glob("obscuro-*.jsonl"):
+    if f.stat().st_mtime < since:
+        continue
+    commits = [r for r in map(json.loads, filter(str.strip, f.open())) if r.get("kind") == "commit"]
+    if not commits:
+        continue
+    ends.append(commits[-1]["clock"])
+    budgets += [r["budget"] for r in commits if r.get("budget")]
+    fallbacks += sum(r["how"] != "search" for r in commits)
+if ends:
+    print("games %d, clock left at end: median %.0f s, min %.0f s" % (len(ends), statistics.median(ends), min(ends)))
+    print("search budget: median %.1f s, max %.1f s; non-search moves %d" % (
+        statistics.median(budgets), max(budgets), fallbacks))
+EOF

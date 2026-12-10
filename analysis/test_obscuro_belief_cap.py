@@ -153,3 +153,23 @@ class PreparedOwnMove(unittest.TestCase):
         b = b.advance(observation(board, False), own_action='d7d5')
         self.assertEqual(NativeStateBelief.own_filtered, used)
         self.assertGreater(b.size, 0)
+
+
+@unittest.skipUnless(HAVE, 'fow_rust needed')
+class IndexOfFenTies(unittest.TestCase):
+    """index_of finds every state when one FEN has several repetition sets
+    (white's unseen knight shuffles back to the start position)."""
+
+    def test_every_state_found(self):
+        from analysis.obscuro_state_belief import NativeStateBelief, relevant_positions
+        board = FowBoard()
+        b = NativeStateBelief.initial(False, max_states=100000)
+        for move in ('g1f3', 'g8f6', 'f3g1', 'f6g8', 'b1c3', 'b8c6', 'c3b1', 'c6b8'):
+            board.push(chess.Move.from_uci(move))
+            ours = board.turn == chess.WHITE
+            b = b.advance(observation(board, False), own_action=move if ours else None)
+        records = [b.record(i) for i in range(b.size)]
+        fens = [r.fen for r in records]
+        self.assertGreater(len(fens) - len(set(fens)), 0)   # FEN ties exist
+        for i, r in enumerate(records):
+            self.assertEqual(b._native.index_of(r.fen, list(relevant_positions(r))), i)

@@ -1402,11 +1402,14 @@ impl CourseStateBelief {
         let items = grouped(positions.into_iter()
             .map(|(board_fen, white, rights, ep)| PosKey { board_fen, white, rights, ep }.repr()).collect());
         // Key order is (fen, items): the FEN range by cached strings, then
-        // the repetition items within it (usually one state).
+        // the repetition items within it.
         let fens = py.detach(|| self.ordered_fens());
         let lo = fens.partition_point(|f| &**f < fen);
         let hi = lo + fens[lo..].partition_point(|f| &**f == fen);
-        (lo..hi).find(|&j| self.states[order[j] as usize].node.rel_items() == items)
+        // Within it the order is by items: binary search, since an endgame
+        // that shuffles reaches one FEN with thousands of repetition sets.
+        let k = lo + order[lo..hi].partition_point(|&i| self.states[i as usize].node.rel_items() < items);
+        (k < hi && self.states[order[k] as usize].node.rel_items() == items).then_some(k)
     }
 
     /// Normalised opponent-model weights in key order (uniform: all equal).

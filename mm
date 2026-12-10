@@ -28,7 +28,7 @@ python -c "import fow_rust as f; f.ObscuroTree.set_kl_gadget; f.CourseStateBelie
     echo "building the Rust engine (a few minutes)"
     command -v cargo >/dev/null || { echo "needs the Rust toolchain (rustup.rs), then run ./mm again"; exit 1; }
     python -c "import maturin" 2>/dev/null || pip install -q maturin
-    (cd vendor/misty/fow_rust && maturin develop --release --locked)
+    (cd vendor/misty/fow_rust && env -u CONDA_PREFIX maturin develop --release --locked)
 }
 if [ ! -x "$SF" ]; then
     echo "building Stockfish 14"

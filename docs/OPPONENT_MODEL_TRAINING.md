@@ -360,6 +360,20 @@ Three levels, in order:
 - Reading: roughly even while searching ~21% fewer nodes (model time + no
   tree reuse). Next: carry-weighted + model vs deployed, same seed.
 
+### 2026-12-10: scorer batch 256 → 32 (memory)
+
+- In the carry-weighted match the model side's RSS climbed to 3.2–3.35 GB by
+  mid-game (deployed ~2.5 GB). Above `--rss-soft-gb 2.9` the driver drops the
+  carried tree, so from ply ~42 the new bot lost tree reuse every move, the
+  handicap this match was meant to remove. Fresh mode never carries a tree,
+  so the earlier match was unaffected.
+- Cause: ONNX Runtime keeps the peak working memory of a 256-board batch
+  (~500–650 MB) and macOS does not return it. Measured per 256 boards:
+  batch 256 0.93 s / +500–650 MB, 64 0.87 s / +180 MB, 32 0.91 s / +60 MB.
+- **`OpponentScorer` default batch is now 32**: same predictions and speed,
+  ~0.5 GB less. Matters in the arena too (4 GiB limit, same valve). The
+  carry-weighted match was restarted on this version.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

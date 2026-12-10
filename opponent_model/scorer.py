@@ -40,13 +40,13 @@ def _log_probs(logits, legal, temperature, floor):
 
 class OpponentScorer:
     def __init__(self, logits_fn, window, *, mover_white, temperature=1.0, floor=0.02,
-                 underpromotion=0.01, top=256, batch=256):
+                 underpromotion=0.01, top=256, batch=32):
         # top: states per opponent move sent to the model (heaviest first);
         # the rest get uniform odds over their legal moves. None: all states.
         self.logits_fn, self.window, self.top = logits_fn, window, top
         self.mover_white = mover_white
         self.temperature, self.floor, self.underpromotion = temperature, floor, underpromotion
-        self.batch = batch
+        self.batch = batch  # 32: same speed as 256 on CPU, ~0.5 GB less peak ONNX memory (it is not returned to the OS)
 
     @classmethod
     def load(cls, path, *, mover_white, threads=2, **kwargs):

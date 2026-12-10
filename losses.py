@@ -40,32 +40,27 @@ def main():
         return str(v).lower().lstrip("v")
     print("%s (id %s), rating %s, version %s" % (name(me), me["id"], me.get("rating"), version))
 
-    games, cursor, scanned, stale_pages, found = [], None, 0, 0, False
+    games, cursor, scanned = [], None, 0
     while True:
-        params = dict(sort="played", order="desc", limit=100)
+        # The API filters by team (player=<id>), so every page is one of ours.
+        params = dict(player=me["id"], sort="played", order="desc", limit=100)
         if cursor is not None:
             params["cursor"] = cursor
         page = client.get("/api/games", params)
-        mine_any = mine_target = 0
         for g in page["games"]:
             scanned += 1
             for colour in ("white", "black"):
                 if g.get(colour + "PlayerId") != me["id"]:
                     continue
-                mine_any += 1
                 if norm(g.get(colour + "Version")) != norm(version):
                     continue
-                mine_target += 1
                 result = g.get("result")
                 lost = result == ("0-1" if colour == "white" else "1-0")
                 if a.all or lost:
                     games.append((g, colour))
-        found = found or mine_target > 0
-        # Newest first: once our games stop being this version, older pages won't be.
-        stale_pages = stale_pages + 1 if (found and mine_any and not mine_target) else 0
         print("\rscanned %d games, kept %d" % (scanned, len(games)), end="", flush=True)
         cursor = page.get("nextCursor")
-        if cursor is None or stale_pages >= 3:
+        if cursor is None:
             break
     print()
 
@@ -93,15 +88,17 @@ def main():
         opp = by_id.get(g.get(other + "PlayerId"), {})
         last = replay["frames"][-1]
         clocks = last.get("clocks") or {}
+        if isinstance(clocks, list):  # replays store [white, black] seconds
+            clocks = dict(zip(("white", "black"), clocks))
         rows.append((name(opp) if opp else str(g.get(other + "PlayerId")), opp.get("rating"), colour,
                      g.get("result"), str(replay.get("reason") or g.get("reason") or "-"),
-                     len(replay["frames"]) - 1, clocks.get(colour) if isinstance(clocks, dict) else None))
+                     len(replay["frames"]) - 1, clocks.get(colour)))
 
     rows.sort(key=lambda r: -(r[1] or 0))
     print("\n%-28s %7s %-6s %-8s %-22s %5s %8s" % ("opponent", "rating", "us", "result", "how", "plies", "our clk"))
     for r in rows:
         print("%-28s %7s %-6s %-8s %-22s %5d %8s" % (r[0][:28], "-" if r[1] is None else "%.0f" % r[1],
-                                                    r[2], r[3], r[4][:22], r[5], "-" if r[6] is None else r[6]))
+                                                    r[2], r[3], r[4][:22], r[5], "-" if r[6] is None else "%.1f" % r[6]))
     print("\n%d games saved in %s" % (len(rows), a.out))
 
 

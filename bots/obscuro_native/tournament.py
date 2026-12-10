@@ -138,6 +138,16 @@ def fallback_move(tracker, side, rng):
     return max(moves, key=score)
 
 
+def prefetch_limit(belief, configured):
+    """Largest belief to prefetch for: `configured` if set; else unlimited
+    when the engine computes the queries in place, 150k states when it has to
+    copy the belief (memory)."""
+    if configured:
+        return configured
+    native = getattr(belief, '_native', None)
+    return float('inf') if hasattr(native, 'opponent_queries_after') else 150000
+
+
 def advance_all(holder, queued):
     """Apply queued (view, own_action) steps to holder[0] in order, popping each
     one applied; on an error holder[0] is the belief after the last applied step."""
@@ -240,8 +250,9 @@ def parse_args(argv=None):
     p.add_argument('--prefetch-top', type=int, default=512,
                    help='with --opponent-model: after our move, score this many heaviest states\' '
                         'opponent queries while the opponent thinks (0: off; default: %(default)s)')
-    p.add_argument('--prefetch-max-states', type=int, default=150000,
-                   help='skip the prefetch above this belief size (it copies the belief once)')
+    p.add_argument('--prefetch-max-states', type=int, default=0,
+                   help='skip the prefetch above this belief size (0: no limit when the engine computes '
+                        'the queries in place; 150000 with an older engine, which copies the belief)')
     p.add_argument('--belief-memory-gb', type=float, default=0.5,
                    help='belief state cap at 1,150 B/state; a step peaks near 2.5 KB/state')
     p.add_argument('--max-nodes', type=int, default=1500000)
@@ -534,7 +545,7 @@ def main(argv=None):
                    **info)
             send('move ' + last_move)
             if search_ok and not queued and args.opponent_model is not None and args.prefetch_top > 0 \
-                    and belief.size <= args.prefetch_max_states:
+                    and belief.size <= prefetch_limit(belief, args.prefetch_max_states):
                 start_prefetch(belief, last_move)
             summary_line(ply, remaining, how, time.monotonic() - started, info, len(queued))
     finally:

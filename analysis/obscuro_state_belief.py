@@ -487,6 +487,10 @@ class NativeStateBelief:
         scorer = NativeStateBelief.opponent_scorer
         if scorer is None:
             return []
+        if hasattr(self._native, 'opponent_queries_after'):
+            # In place: the heaviest `top` states with our move applied on
+            # the fly, heaviest first, no copy of the belief.
+            return self._native.opponent_queries_after(own_action, scorer.window, top)
         nxt = self._native.advance_own_unfiltered(own_action)
         if nxt in ('limit', 'empty'):
             return []

@@ -66,3 +66,52 @@ class PredictedOverflow(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipUnless(HAVE and hasattr(fow_rust.CourseStateBelief, 'opponent_queries_after'),
+                     'fow_rust with in-place opponent_queries_after needed')
+class InPlacePrefetchQueries(unittest.TestCase):
+    """CourseStateBelief.opponent_queries_after equals the copy-based queries
+    (advance_own_unfiltered(...).opponent_queries) and is heaviest first."""
+
+    def belief(self):
+        from analysis.obscuro_state_belief import NativeStateBelief
+        board = FowBoard()
+        b = NativeStateBelief.initial(False, max_states=100000)
+        for move in ('h2h3', 'a7a6', 'g2g3', 'b7b6', 'a2a3'):
+            board.push(chess.Move.from_uci(move))
+            ours = board.turn == chess.WHITE
+            b = b.advance(observation(board, False), own_action=move if ours else None)
+        return b, board
+
+    def test_same_queries_as_the_copy(self):
+        b, board = self.belief()           # black to move, 5056 states
+        native = b._native
+        for move in ('c7c6', 'g8f6', 'e7e5'):
+            rows, old = native.advance_own_unfiltered(move).opponent_queries(8, None)
+            new = native.opponent_queries_after(move, 8, native.size())
+            key = lambda q: (tuple(q[0]), tuple(q[1]), tuple(q[2]))
+            self.assertEqual(sorted(map(key, new)), sorted(map(key, old)), move)
+            self.assertEqual(len(new), len(set(map(key, new))))
+
+    def test_top_takes_the_heaviest_states_first(self):
+        import numpy as np
+        b, board = self.belief()
+        native = b._native
+        # Weight states with a fake model on the next opponent step.
+        board.push(chess.Move.from_uci('c7c6'))
+        nxt = native.advance(observation(board, False), 'c7c6')
+        rows, queries = nxt.opponent_queries(8, None)
+        logp = [[-0.1 * k for k in range(len(q[2]))] for q in queries]
+        board.push(chess.Move.from_uci('b2b3'))
+        weighted = nxt.advance(observation(board, False), None, rows, [q[2] for q in queries], logp)
+        if weighted in ('limit', 'empty'):
+            self.skipTest('no weighted belief')
+        logw = np.asarray(weighted.internal_logw())
+        top = weighted.opponent_queries_after('g8f6', 8, 5)
+        self.assertLessEqual(len(top), 5)
+        full = weighted.opponent_queries_after('g8f6', 8, weighted.size())
+        key = lambda q: (tuple(q[0]), tuple(q[1]), tuple(q[2]))
+        # The heaviest state's query comes first in both.
+        self.assertEqual(key(top[0]), key(full[0]))
+        self.assertGreater(logw.max(), logw.min())

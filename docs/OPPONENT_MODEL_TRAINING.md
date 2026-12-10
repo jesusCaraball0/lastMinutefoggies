@@ -480,6 +480,22 @@ Three levels, in order:
 - Tests: `analysis/test_obscuro_belief_cap.py` (an overflowing step never runs
   on the full parent set; a fitting step is one full step),
   `opponent_model/test_scorer_deadline.py`.
+- Prefetch in place (`CourseStateBelief.opponent_queries_after(own_action,
+  window, top)`): the prefetch used to build the whole belief after our move
+  (`advance_own_unfiltered`: every state with its history copied) only to
+  read the opponent queries off it, so it was skipped above 150k states,
+  exactly the slow turns. The native method applies our move on the fly,
+  groups successors as `step` merges them (same position and repetition
+  positions: after a pawn move or capture different histories merge, and the
+  query shows the representative's history) by a hash only, sums each
+  group's weight, and builds queries for the `top` heaviest groups, heaviest
+  first. Equal to the copy-based queries (test in
+  `analysis/test_obscuro_belief_cap.py`). `--prefetch-max-states` now
+  defaults to no limit with this engine (150k with an older one).
+  zebrbf27 replay, prefetch cut at half the opponent's arena think time:
+  queries for a 350k belief in 0.06-0.13 s; on-clock belief work over the
+  game 25.6 -> 20.9 s; plies 44-52 now 0.8-1.8 s (were 3.8-5.4 s before
+  these fixes).
 
 ### 2026-12-10: adaptive time plan (`--time-plan adaptive`, off by default)
 

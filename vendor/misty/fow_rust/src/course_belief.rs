@@ -1118,6 +1118,117 @@ impl CourseStateBelief {
         })
     }
 
+    /// The opponent-model queries for the opponent's decision after our
+    /// `own_action`, computed in place from the `top` heaviest states (our
+    /// move applied on the fly, no view filter, nothing materialised), one
+    /// per distinct (opponent view, recent decisions, legal moves), heaviest
+    /// first. Equal to `advance_own_unfiltered(own_action).opponent_queries`
+    /// on those states, without building that belief (the prefetch skipped
+    /// beliefs above 150k states because of that copy). States where the
+    /// action is not legal are skipped.
+    #[allow(clippy::type_complexity)]
+    fn opponent_queries_after(&self, py: Python<'_>, own_action: &str, window: usize, top: usize)
+        -> PyResult<Vec<(Vec<String>, Vec<String>, Vec<String>)>> {
+        if window < 1 || window > RING + 1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!("window must be 1..={}", RING + 1)));
+        }
+        if self.turn_white != self.perspective {
+            return Err(pyo3::exceptions::PyValueError::new_err("opponent_queries_after needs our move"));
+        }
+        let m = match parse_uci(own_action) {
+            Some(m) if uci(m) == own_action => m,
+            _ => return Err(pyo3::exceptions::PyValueError::new_err("Canonical UCI own action required")),
+        };
+        let opp = !self.perspective;
+        Ok(py.detach(|| {
+            use std::hash::{Hash, Hasher};
+            // Group the successors as `step` merges them (same position and
+            // repetition positions; a pawn move or capture resets the latter,
+            // so different histories merge), without building them: a hash
+            // per successor, the group's weight summed and its smallest
+            // history as representative (whose decisions the query shows).
+            let hashed: Vec<Option<u64>> = {
+                let t = self.table.read().unwrap();
+                self.states.par_iter().map(|s| {
+                    if !s.pos.fow_moves().contains(&m) {
+                        return None;
+                    }
+                    let child = s.pos.push(m);
+                    let start = s.rel.len().saturating_sub(child.half as usize);
+                    let mut rel: Vec<u32> = s.rel[start..].iter().copied()
+                        .filter(|&id| t.keys[id as usize].rights == child.rights).collect();
+                    rel.sort_unstable();
+                    let mut h = FxHasher::default();
+                    child.hash_key().hash(&mut h);
+                    rel.hash(&mut h);
+                    Some(h.finish())
+                }).collect()
+            };
+            let mut groups: FxHashMap<u64, (usize, f64)> = FxHashMap::default();
+            for (i, h) in hashed.iter().enumerate() {
+                let Some(h) = h else { continue };
+                let w = self.states[i].logw;
+                groups.entry(*h).and_modify(|g| {
+                    if history_cmp(&self.states[i].path, &self.states[g.0].path) == std::cmp::Ordering::Less {
+                        g.0 = i;
+                    }
+                    g.1 = logaddexp(g.1, w);
+                }).or_insert((i, w));
+            }
+            let mut reps_w: Vec<(usize, f64)> = groups.into_values().collect();
+            let heavier = |a: &(usize, f64), b: &(usize, f64)| b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| history_cmp(&self.states[a.0].path, &self.states[b.0].path));
+            let k = top.min(reps_w.len());
+            if k == 0 {
+                return Vec::new();
+            }
+            if k < reps_w.len() {
+                reps_w.select_nth_unstable_by(k - 1, heavier);
+                reps_w.truncate(k);
+            }
+            reps_w.sort_by(heavier);
+            let idx: Vec<usize> = reps_w.iter().map(|r| r.0).collect();
+            let items: Vec<(Pos, (u64, [u64; RING], Vec<u16>))> = idx.par_iter().map(|&i| {
+                let s = &self.states[i];
+                let child = s.pos.push(m);
+                let mut legal: Vec<u16> = child.fow_moves().into_iter().map(encode).collect();
+                legal.sort_unstable();
+                let key = (decision_hash(&child.observation(opp), u16::MAX), s.ring, legal);
+                (child, key)
+            }).collect();
+            let mut seen: FxHashMap<&(u64, [u64; RING], Vec<u16>), ()> = FxHashMap::default();
+            let mut reps: Vec<(usize, &Pos, &Vec<u16>)> = Vec::new();
+            for (&i, (child, key)) in idx.iter().zip(&items) {
+                if seen.insert(key, ()).is_none() {
+                    reps.push((i, child, &key.2));
+                }
+            }
+            reps.par_iter().map(|&(i, child, legal_codes)| {
+                let s = &self.states[i];
+                // Our move adds no opponent decision: its decisions are the
+                // parent's, and its current view is the child's.
+                let (_, events) = replay(&s.path, &s.fix, opp);
+                let mut decisions: Vec<(String, String)> = Vec::new();
+                let mut last = String::new();
+                for (kind, value) in events {
+                    if kind == "observation" {
+                        last = value;
+                    } else {
+                        decisions.push((last.clone(), value));
+                    }
+                }
+                let keep = decisions.len().saturating_sub(window - 1);
+                let mut views: Vec<String> = decisions[keep..].iter().map(|d| d.0.clone()).collect();
+                let moves: Vec<String> = decisions[keep..].iter().map(|d| d.1.clone()).collect();
+                views.push(child.observation(opp));
+                let mut legal: Vec<String> = legal_codes.iter().map(|&c| uci(decode(c))).collect();
+                legal.sort();
+                (views, moves, legal)
+            }).collect()
+        }))
+    }
+
     /// Opponent-model log weights in internal order (the order `subsample`
     /// indices use); 0.0 everywhere while the belief is uniform.
     fn internal_logw(&self) -> Vec<f64> {

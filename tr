@@ -1,0 +1,22 @@
+#!/bin/bash
+# Continue training the opponent model from the previous run's best weights.
+#
+#   ./tr              # big_v2 -> big_v3, 9 h
+#   ./tr 6            # same, 6 h
+#   ./tr 9 v3 v4      # big_v3 -> big_v4, 9 h
+#
+# Fine-tuning settings (halved learning rates), the v2 dataset cache, and the
+# Mac kept awake. Writes a new folder, so the source run stays untouched.
+set -euo pipefail
+cd "$(dirname "$0")"
+HOURS=${1:-9}
+FROM=out/opponent/big_${2:-v2}
+TO=out/opponent/big_${3:-v3}
+CACHE=out/cache/oppponent_full_20261208_elo1700.npz
+[ -f "$FROM/best.pt" ] || { echo "no checkpoint at $FROM/best.pt"; exit 1; }
+[ -f "$CACHE" ] || { echo "no dataset cache at $CACHE (ls out/cache)"; exit 1; }
+source .venv/bin/activate
+echo "fine-tuning $FROM -> $TO for $HOURS h"
+caffeinate -i python -m opponent_model.train --data game_data_1700 --cache "$CACHE" \
+    --out "$TO" --init "$FROM/best.pt" --muon-lr 0.0025 --adam-lr 3.75e-05 \
+    --max-minutes "$((HOURS * 60))"

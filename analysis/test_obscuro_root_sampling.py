@@ -337,3 +337,31 @@ class ModelWeightsReachTheSearch(unittest.TestCase):
         belief, session, result = self.play(_PeakedScorer(), 'carry')
         self.assertIsNotNone(belief.weights)
         self.assertEqual(session._priors, {})              # carry: no priors, every new root reach 1
+
+
+@unittest.skipUnless(HAVE, 'needs rebuilt fow_rust and FOW_STOCKFISH')
+class CapSubsetKeepsLikelyBoards(unittest.TestCase):
+    def test_heaviest_half_survives_the_cap(self):
+        import chess
+        from referee import FowBoard, fow_moves, observation
+        from analysis.obscuro_state_belief import NativeStateBelief
+        self.addCleanup(setattr, NativeStateBelief, 'opponent_scorer', None)
+        NativeStateBelief.opponent_scorer = _PeakedScorer()
+        board, belief, rng = FowBoard(), NativeStateBelief.initial(True, max_states=100000), random.Random(1)
+        while belief.size < 200:
+            for _ in range(2):
+                move = rng.choice(sorted(m.uci() for m in fow_moves(board)))
+                own = board.turn == chess.WHITE
+                board.push(chess.Move.from_uci(move))
+                belief = belief.advance(observation(board, True), own_action=move if own else None)
+        n, keep = belief.size, belief.size // 4
+        logw = belief._native.internal_logw()
+        self.assertGreater(max(logw) - min(logw), 1.0)     # the model made it non-uniform
+        picked = belief._cap_subset(random.Random(2), n, keep)
+        self.assertEqual(len(picked), keep)
+        self.assertEqual(len(set(picked)), keep)
+        heaviest = sorted(range(n), key=lambda i: (-logw[i], i))[:keep // 2]
+        self.assertTrue(set(heaviest) <= set(picked))
+        NativeStateBelief.opponent_scorer = None             # uniform belief: plain uniform draw
+        self.assertEqual(belief._cap_subset(random.Random(2), n, keep),
+                         random.Random(2).sample(range(n), keep))

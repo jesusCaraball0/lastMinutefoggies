@@ -414,6 +414,31 @@ Three levels, in order:
 - Checked here with a random 2-layer model: priors track belief weights
   (max/min 3 to 1.2e4 as the belief grows), 0 unmatched groups.
 
+### 2026-12-10: capture losses, belief cap by weight, model scoring during the opponent's turn
+
+- Loss analysis of all 171 v5 arena losses (`losses.py`, `why.py`): the
+  biggest bucket is a piece lost to an unseen attacker (82), often our queen
+  or rook capturing into a square a hidden piece defends (38 games).
+- `recap.py` replays those 38 decisions. Deployed repeats the losing capture
+  in 23/38; depth 2–4 or 10 s: 19–24 (noise). Tracing gm19ok9u: the search
+  is right on the true board (−7 pawns) but the defending rook is on f8 in
+  only 7% of the uniform belief. With big_v1 weights the share of boards
+  where the real recapture is possible jumps in most positions (9→87%,
+  24→88%, 43→98%), and the model version repeats only **12/38**.
+- Belief cap: on overflow the driver used to keep a uniform random subset of
+  parents, which dropped the true board in 2 of the 38 (hyeemdad,
+  ryvvncnh). With the opponent model it now keeps the heaviest half of the
+  subset plus a uniform draw from the rest (`_cap_subset`; needs
+  `CourseStateBelief.internal_logw`, so rebuild fow_rust). Kept states keep
+  their weights.
+- Prefetch (`--prefetch`, on by default with `--opponent-model`): right after
+  our move, a background thread applies our own move's belief step and
+  scores the opponent's reply with the model, while the opponent thinks and
+  our process is otherwise idle. Our turn then only applies the opponent
+  step with the precomputed scores (telemetry `prefetch`,
+  `opponent_model.prescored_seconds`, `opponent_model.seconds` = 0). This
+  returns the search time the model step used to take.
+
 ## Results
 
 Best so far (big run v1, 2 passes on the full >= 1700 download): test nll

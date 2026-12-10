@@ -40,6 +40,7 @@ import json
 from pathlib import Path
 import random
 import resource
+import threading
 import time
 import traceback
 
@@ -160,6 +161,37 @@ def search_budget(remaining, elapsed, share, search_max, belief_seconds, overrun
     return min(usual, move_ceiling(remaining, emergency) - elapsed - overrun)
 
 
+def start_prefetch(belief, step, allowance):
+    """Background thread: apply our own move's belief step and, with an
+    opponent model, score the opponent's reply while the opponent is thinking
+    (our process is otherwise idle then). Returns (thread, out); out gets
+    'belief' (the advanced belief) or 'error', plus 'seconds'."""
+    out = {}
+
+    def work():
+        cls = type(belief)
+        started = time.monotonic()
+        cls.deadline = started + allowance
+        try:
+            advanced = belief.advance(step[0], own_action=step[1])
+            scorer = getattr(cls, 'opponent_scorer', None)
+            if scorer is not None and hasattr(advanced, '_native'):
+                t = time.monotonic()
+                rows, queries = advanced._native.opponent_queries(scorer.window, getattr(scorer, 'top', None))
+                logp = scorer.score(queries)
+                cls.prescored = (advanced._native, rows, queries, logp, time.monotonic() - t)
+            out['belief'] = advanced
+        except Exception as error:   # the move's own path redoes the step
+            out['error'] = repr(error)
+        finally:
+            cls.deadline = None
+            out['seconds'] = time.monotonic() - started
+
+    thread = threading.Thread(target=work, name='belief-prefetch', daemon=True)
+    thread.start()
+    return thread, out
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--stockfish', type=Path, default=ROOT / 'bin/stockfish')
@@ -197,6 +229,9 @@ def parse_args(argv=None):
                    help='above this, drop the carried tree and caches before searching')
     p.add_argument('--rss-hard-gb', type=float, default=3.5,
                    help='above this (after trimming), play the fallback move instead of searching')
+    p.add_argument('--prefetch', choices=('auto', 'on', 'off'), default='auto',
+                   help="apply our own move's belief step and score the opponent's reply with the "
+                        "model while the opponent thinks (auto: on with --opponent-model)")
     p.add_argument('--telemetry', type=Path, default=None,
                    help='default: /tmp/obscuro-PID.jsonl; "-" disables')
     args = p.parse_args(argv)
@@ -207,6 +242,8 @@ def parse_args(argv=None):
         args.root_sampling = 'carry' if args.opponent_model is None else 'carry-weighted'
     if args.root_gadget is None:
         args.root_gadget = 'resolve-maxmargin' if args.opponent_model is None else 'kl'
+    if args.prefetch == 'auto':
+        args.prefetch = 'on' if args.opponent_model is not None else 'off'
     if args.opponent_model is not None and args.root_sampling == 'carry':
         # Plain carry samples uniformly, so the model would cost time and change nothing.
         p.error('--opponent-model needs --root-sampling carry-weighted or fresh '
@@ -281,6 +318,8 @@ def main(argv=None):
     last_move = None
     failures = 0
     overrun = 0.25       # learned choose() wall time beyond its budget
+    prefetch = None      # (thread, out, step) while our own move's step runs ahead
+    clock_after_move = float(base)
     try:
         for raw in sys.stdin:
             line = raw.strip()
@@ -295,6 +334,12 @@ def main(argv=None):
                     own = (ply % 2 == 0) == side
                     queued.append((line, last_move if own else None))
                     ply += 1
+                    if (own and args.prefetch == 'on' and search_ok and prefetch is None
+                            and len(queued) == 1 and belief is not None
+                            and clock_after_move > args.emergency_seconds):
+                        allowance = belief_allowance(clock_after_move, args.emergency_seconds,
+                                                     args.belief_seconds_max)
+                        prefetch = start_prefetch(belief, queued[0], allowance) + (queued[0],)
                 continue
             try:
                 remaining = float(line)
@@ -309,6 +354,18 @@ def main(argv=None):
                                apply_king_safety=False)[1]
             legal_uci = {m.uci() for m in legal}
             chosen, how, info = None, 'fallback', {}
+            if prefetch is not None:
+                thread, out, step = prefetch
+                prefetch = None
+                waited = time.monotonic()
+                thread.join()   # bounded by its belief deadline plus one scoring pass
+                info.update(prefetch=dict(seconds=out.get('seconds'), wait=time.monotonic() - waited,
+                                          error=out.get('error')))
+                if 'belief' in out and queued and queued[0] is step:
+                    belief = out['belief']
+                    queued.pop(0)
+                elif belief is not None:
+                    type(belief).prescored = None
 
             if search_ok and remaining > args.emergency_seconds:
                 try:
@@ -424,6 +481,7 @@ def main(argv=None):
                    wall=time.monotonic() - started, queued=len(queued), search_ok=search_ok,
                    peak_rss_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == 'darwin' else 2**10),
                    **info)
+            clock_after_move = remaining - (time.monotonic() - started)
             send('move ' + last_move)
             summary_line(ply, remaining, how, time.monotonic() - started, info, len(queued))
     finally:

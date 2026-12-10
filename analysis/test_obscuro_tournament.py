@@ -108,3 +108,29 @@ def test_every_time_allowance_fits_inside_the_clock():
     # Near the reserve there is no time to resample; with a full clock there is.
     assert rescue_allowance(emergency + 1, 0.5, emergency, 60.0) is None
     assert rescue_allowance(180, 3, emergency, 60.0) == 54
+
+
+@pytest.mark.skipif(not STOCKFISH.exists(), reason='needs the pinned Stockfish 14 build')
+def test_prefetch_scores_the_opponent_reply_ahead_of_time(tmp_path):
+    pytest.importorskip('onnxruntime')
+    torch = pytest.importorskip('torch')
+    from opponent_model.model import ModelConfig, OpponentModel
+    from opponent_model.export import export
+    torch.manual_seed(0)
+    cfg = ModelConfig(layers=2, dim=32, heads=4)
+    torch.save(dict(model=OpponentModel(cfg).state_dict(), config=cfg.to_dict(), step=1, temperature=1.0),
+               tmp_path / 'm.pt')
+    export(tmp_path / 'm.pt', tmp_path / 'm.onnx')
+    telemetry = tmp_path / 't.jsonl'
+    play(tmp_path, [sys.executable, '-u', str(DRIVER), '--stockfish', str(STOCKFISH), '--seed', '6',
+                    '--search-seconds', '0.5', '--opponent-model', str(tmp_path / 'm.onnx'),
+                    '--telemetry', str(telemetry)], 'w', plies=20)
+    log = rows(telemetry)
+    assert log[0]['kind'] == 'identity' and log[0]['root_gadget'] == 'kl'
+    commits = [r for r in log if r['kind'] == 'commit']
+    assert {r['how'] for r in commits} == {'search'}
+    later = commits[1:]
+    assert later and all(r.get('prefetch') and r['prefetch']['error'] is None for r in later)
+    # The model ran during the opponent's turn: nothing left to score on ours.
+    steps = [r.get('opponent_model') for r in later]
+    assert all(s and s['seconds'] == 0.0 and 'prescored_seconds' in s for s in steps), steps

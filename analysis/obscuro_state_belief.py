@@ -360,6 +360,14 @@ def _advance_scored(native, view, own_action):
     if scorer is None or own_action is not None:
         return native.advance(view, own_action)
     started = time.monotonic()
+    pre = NativeStateBelief.prescored
+    if pre is not None and pre[0] is native:
+        # Scored while the opponent was thinking (tournament prefetch).
+        NativeStateBelief.prescored = None
+        _, rows, queries, logp, spent = pre
+        NativeStateBelief.last_model_step = dict(states=len(rows), queries=len(queries),
+                                                 seconds=0.0, prescored_seconds=spent)
+        return native.advance(view, None, rows, [q[2] for q in queries], logp)
     # Only the heaviest states get the model (scorer.top, None: all); the rest
     # get uniform odds over their legal moves.
     rows, queries = native.opponent_queries(scorer.window, getattr(scorer, 'top', None))
@@ -470,6 +478,9 @@ class NativeStateBelief:
     # π(move | what the opponent saw); see course_belief.rs.
     opponent_scorer = None
     last_model_step = None
+    # (native, rows, queries, logp, seconds): model scores computed ahead of
+    # time for the belief ``native`` (opponent to move); used once.
+    prescored = None
 
     @property
     def weights(self):
@@ -484,8 +495,8 @@ class NativeStateBelief:
             raise ResourceLimit('Belief step exceeded its time allowance')
 
     def _step(self, view, own_action, rng):
-        """One transition; on the memory cap, advance a uniform random subset
-        of parents sized (from a probe) so its successors fill the cap.
+        """One transition; on the memory cap, advance a subset of parents
+        (``_cap_subset``) sized (from a probe) so its successors fill the cap.
         Returns (native or 'empty', sampled)."""
         result = _advance_scored(self._native, view, own_action)
         if result != 'limit':
@@ -500,9 +511,24 @@ class NativeStateBelief:
         while result == 'limit':
             if keep < 1:
                 raise ResourceLimit('State cap too small to advance even one sampled parent')
-            result = _advance_scored(self._native.subsample(rng.sample(range(n), keep)), view, own_action)
+            result = _advance_scored(self._native.subsample(self._cap_subset(rng, n, keep)), view, own_action)
             keep //= 2
         return result, True
+
+    def _cap_subset(self, rng, n, keep):
+        """Parents kept at the memory cap (internal indices). Uniform while
+        the belief is uniform; with the opponent model, the heaviest half of
+        ``keep`` plus a uniform draw from the rest, so likely boards (often
+        the true one) survive the cut and unlikely ones are still covered.
+        Kept states keep their weights: the result is the model's belief
+        restricted to the subset."""
+        if NativeStateBelief.opponent_scorer is None or not hasattr(self._native, 'internal_logw'):
+            return rng.sample(range(n), keep)
+        logw = self._native.internal_logw()
+        heavy = keep // 2
+        order = sorted(range(n), key=lambda i: (-logw[i], i))
+        top, rest = order[:heavy], order[heavy:]
+        return top + rng.sample(rest, keep - heavy)
 
     @staticmethod
     def _exact_replay(anchor, trail):

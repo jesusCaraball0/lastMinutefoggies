@@ -1103,6 +1103,12 @@ impl CourseStateBelief {
                                order: Default::default() })
     }
 
+    /// Opponent-model log weights in internal order (the order `subsample`
+    /// indices use); 0.0 everywhere while the belief is uniform.
+    fn internal_logw(&self) -> Vec<f64> {
+        self.states.iter().map(|s| s.logw).collect()
+    }
+
     /// Key-order index of the state with this FEN and repetition positions.
     fn index_of(&self, py: Python<'_>, fen: &str, positions: Vec<(String, bool, u64, Option<u32>)>) -> Option<usize> {
         let order = py.detach(|| self.order());

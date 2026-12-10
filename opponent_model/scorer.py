@@ -47,6 +47,10 @@ class OpponentScorer:
         self.mover_white = mover_white
         self.temperature, self.floor, self.underpromotion = temperature, floor, underpromotion
         self.batch = batch  # 32: same speed as 256 on CPU, ~0.5 GB less peak ONNX memory (it is not returned to the OS)
+        # log π per query computed ahead (prefetch, while the opponent thinks);
+        # score() takes hits from here and runs the model on the rest.
+        self.cache = {}
+        self.hits = self.misses = 0
 
     @classmethod
     def load(cls, path, *, mover_white, threads=2, **kwargs):
@@ -82,7 +86,39 @@ class OpponentScorer:
             return model(torch.from_numpy(views), torch.from_numpy(moves), torch.from_numpy(legal)).numpy()
         return cls(logits_fn, model.cfg.window, mover_white=mover_white, **kwargs)
 
+    @staticmethod
+    def key(query):
+        views, moves, legal = query
+        return tuple(views), tuple(moves), tuple(legal)
+
+    def prefetch(self, queries, stop=None):
+        """Score queries into the cache (replacing it), a batch at a time,
+        until done or ``stop`` (a threading.Event) is set. Returns the count
+        scored."""
+        cache, done = {}, 0
+        self.cache = cache
+        for start in range(0, len(queries), self.batch):
+            if stop is not None and stop.is_set():
+                break
+            chunk = [q for q in queries[start:start + self.batch] if self.key(q) not in cache]
+            if chunk:
+                for q, logp in zip(chunk, self._score(chunk)):
+                    cache[self.key(q)] = logp
+            done = start + self.batch
+        return min(done, len(queries))
+
     def score(self, queries):
+        cache = self.cache
+        out = [cache.get(self.key(q)) for q in queries]
+        missing = [i for i, r in enumerate(out) if r is None]
+        self.hits += len(queries) - len(missing)
+        self.misses += len(missing)
+        if missing:
+            for i, r in zip(missing, self._score([queries[i] for i in missing])):
+                out[i] = r
+        return out
+
+    def _score(self, queries):
         out = []
         for start in range(0, len(queries), self.batch):
             chunk = queries[start:start + self.batch]

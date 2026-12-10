@@ -19,8 +19,25 @@ FAILURES = {'Illegal move', 'Time forfeit', 'Bot exited', 'Bot startup timed out
             'Bot exited before completing startup', 'Model initialization timed out'}
 
 
-def play(tmp_path, obscuro, color, *, base=60, increment=1, plies=30):
+SLOW_BASELINE = """
+import subprocess, sys, threading, time
+child = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+def pump():
+    for line in sys.stdin:
+        child.stdin.write(line); child.stdin.flush()
+    child.stdin.close()
+threading.Thread(target=pump, daemon=True).start()
+for line in child.stdout:
+    if line.startswith('move '):
+        time.sleep(float(sys.argv[1]))   # a thinking opponent
+    sys.stdout.write(line); sys.stdout.flush()
+"""
+
+
+def play(tmp_path, obscuro, color, *, base=60, increment=1, plies=30, think=0.0):
     baseline = [sys.executable, '-u', str(ROOT / 'baseline.py'), '--seed', '3']
+    if think:
+        baseline = [sys.executable, '-u', '-c', SLOW_BASELINE, str(think)] + baseline
     white, black = (obscuro, baseline) if color == 'w' else (baseline, obscuro)
     output = tmp_path / ('game-%s.json' % color)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ROOT / 'vendor/misty/src'), str(ROOT)]))
@@ -91,8 +108,13 @@ def test_every_time_allowance_fits_inside_the_clock():
     # v5 lost 8 arena games on time with 8-10 s left: a 3 s belief floor and a
     # resample allowed past the reserve. Every part of a move must now fit
     # inside remaining - emergency / 2, whatever the clock.
-    from bots.obscuro_native.tournament import (
+    saved = os.environ.get('OBSCURO_BELIEF_SAMPLE')
+    from bots.obscuro_native.tournament import (   # its import opts in to belief sampling
         belief_allowance, move_ceiling, parse_args, rescue_allowance, search_budget)
+    if saved is None:   # keep the belief tests' exact-limit behaviour
+        os.environ.pop('OBSCURO_BELIEF_SAMPLE', None)
+    else:
+        os.environ['OBSCURO_BELIEF_SAMPLE'] = saved
     emergency = parse_args([]).emergency_seconds
     assert emergency >= 15
     for remaining in [emergency + d for d in (0.01, 0.5, 1, 2, 5, 10, 40, 160)]:
@@ -124,13 +146,15 @@ def test_prefetch_scores_the_opponent_reply_ahead_of_time(tmp_path):
     telemetry = tmp_path / 't.jsonl'
     play(tmp_path, [sys.executable, '-u', str(DRIVER), '--stockfish', str(STOCKFISH), '--seed', '6',
                     '--search-seconds', '0.5', '--opponent-model', str(tmp_path / 'm.onnx'),
-                    '--telemetry', str(telemetry)], 'w', plies=20)
+                    '--telemetry', str(telemetry)], 'w', plies=20, think=1.0)
     log = rows(telemetry)
     assert log[0]['kind'] == 'identity' and log[0]['root_gadget'] == 'kl'
     commits = [r for r in log if r['kind'] == 'commit']
     assert {r['how'] for r in commits} == {'search'}
     later = commits[1:]
-    assert later and all(r.get('prefetch') and r['prefetch']['error'] is None for r in later)
-    # The model ran during the opponent's turn: nothing left to score on ours.
-    steps = [r.get('opponent_model') for r in later]
-    assert all(s and s['seconds'] == 0.0 and 'prescored_seconds' in s for s in steps), steps
+    assert later and all(r.get('prefetch') and 'error' not in r['prefetch'] for r in later), later
+    # The model ran during the opponent's turn: the belief step found its
+    # queries in the cache (prefetch covers the heaviest 512 states of a superset).
+    steps = [r['opponent_model'] for r in later if r.get('opponent_model')]
+    assert steps and all('cached' in s for s in steps), steps
+    assert sum(s['cached'] for s in steps) >= 0.8 * sum(s['queries'] for s in steps), steps

@@ -783,7 +783,7 @@ impl CourseStateBelief {
         })
     }
 
-    fn step(&self, view: &str, own_action: Option<&str>, scores: Option<&Scores>) -> PyResult<Step> {
+    fn step(&self, view: Option<&str>, own_action: Option<&str>, scores: Option<&Scores>) -> PyResult<Step> {
         let own = self.turn_white == self.perspective;
         if own != own_action.is_some() {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -842,7 +842,7 @@ impl CourseStateBelief {
                             }
                         };
                         let child = parent.pos.push(m);
-                        if child.observation(persp) != view {
+                        if view.is_some_and(|v| child.observation(persp) != v) {
                             continue;
                         }
                         let key = child.key();
@@ -946,7 +946,7 @@ impl CourseStateBelief {
             }
             _ => return Err(pyo3::exceptions::PyValueError::new_err("rows, legal and logp go together")),
         };
-        let step = py.detach(|| self.step(view, own_action, scores.as_ref()))?;
+        let step = py.detach(|| self.step(Some(view), own_action, scores.as_ref()))?;
         Ok(match step {
             Step::Limit => "limit".into_pyobject(py)?.into_any().unbind(),
             Step::Empty => "empty".into_pyobject(py)?.into_any().unbind(),
@@ -1101,6 +1101,21 @@ impl CourseStateBelief {
         Ok(CourseStateBelief { perspective: self.perspective, max_states: self.max_states,
                                turn_white: self.turn_white, states, table: self.table.clone(),
                                order: Default::default() })
+    }
+
+    /// Our own move applied to every state without the observation that
+    /// follows it (the arena sends that only after the opponent replies):
+    /// a superset of the next belief, for scoring the opponent's coming
+    /// decision while it thinks. "limit", "empty" or the belief.
+    fn advance_own_unfiltered(&self, py: Python<'_>, own_action: &str) -> PyResult<Py<PyAny>> {
+        let step = py.detach(|| self.step(None, Some(own_action), None))?;
+        Ok(match step {
+            Step::Limit => "limit".into_pyobject(py)?.into_any().unbind(),
+            Step::Empty => "empty".into_pyobject(py)?.into_any().unbind(),
+            Step::Ok(states) => Py::new(py, CourseStateBelief {
+                perspective: self.perspective, max_states: self.max_states, turn_white: !self.turn_white,
+                states, table: self.table.clone(), order: Default::default() })?.into_any(),
+        })
     }
 
     /// Opponent-model log weights in internal order (the order `subsample`

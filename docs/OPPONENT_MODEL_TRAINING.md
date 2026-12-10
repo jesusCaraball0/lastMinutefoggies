@@ -431,13 +431,20 @@ Three levels, in order:
   subset plus a uniform draw from the rest (`_cap_subset`; needs
   `CourseStateBelief.internal_logw`, so rebuild fow_rust). Kept states keep
   their weights.
-- Prefetch (`--prefetch`, on by default with `--opponent-model`): right after
-  our move, a background thread applies our own move's belief step and
-  scores the opponent's reply with the model, while the opponent thinks and
-  our process is otherwise idle. Our turn then only applies the opponent
-  step with the precomputed scores (telemetry `prefetch`,
-  `opponent_model.prescored_seconds`, `opponent_model.seconds` = 0). This
-  returns the search time the model step used to take.
+- Prefetch (with `--opponent-model`; `--prefetch-top 512`, 0 turns it off):
+  the arena sends the view after our move only once the opponent has
+  replied, so right after sending our move a background thread applies the
+  move to every belief state without that view
+  (`CourseStateBelief.advance_own_unfiltered`, a superset of the next
+  belief), takes the opponent queries of its 512 heaviest states and scores
+  them into `OpponentScorer.cache` while the opponent thinks. Our turn stops
+  it (at most one more batch) and the belief step scores only cache misses.
+  On the v5 loss replays top 512 covers 91% of the next step's queries; in a
+  50-ply game against the deployed bot every model step was fully cached
+  (~0 s instead of ~0.7 s) and the search budget went from ~4.2 s back to
+  ~4.9 s. Skipped above 150k belief states (`--prefetch-max-states`: it
+  copies the belief once). Telemetry: `prefetch` (queries, scored, seconds,
+  error), `opponent_model.cached`.
 
 ## Results
 

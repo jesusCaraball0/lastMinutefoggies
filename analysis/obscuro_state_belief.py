@@ -360,19 +360,13 @@ def _advance_scored(native, view, own_action):
     if scorer is None or own_action is not None:
         return native.advance(view, own_action)
     started = time.monotonic()
-    pre = NativeStateBelief.prescored
-    if pre is not None and pre[0] is native:
-        # Scored while the opponent was thinking (tournament prefetch).
-        NativeStateBelief.prescored = None
-        _, rows, queries, logp, spent = pre
-        NativeStateBelief.last_model_step = dict(states=len(rows), queries=len(queries),
-                                                 seconds=0.0, prescored_seconds=spent)
-        return native.advance(view, None, rows, [q[2] for q in queries], logp)
     # Only the heaviest states get the model (scorer.top, None: all); the rest
     # get uniform odds over their legal moves.
     rows, queries = native.opponent_queries(scorer.window, getattr(scorer, 'top', None))
-    logp = scorer.score(queries)
+    hits = getattr(scorer, 'hits', 0)
+    logp = scorer.score(queries)   # cache hits from the tournament prefetch are free
     NativeStateBelief.last_model_step = dict(states=len(rows), queries=len(queries),
+                                             cached=getattr(scorer, 'hits', 0) - hits,
                                              seconds=time.monotonic() - started)
     return native.advance(view, None, rows, [q[2] for q in queries], logp)
 
@@ -478,9 +472,19 @@ class NativeStateBelief:
     # π(move | what the opponent saw); see course_belief.rs.
     opponent_scorer = None
     last_model_step = None
-    # (native, rows, queries, logp, seconds): model scores computed ahead of
-    # time for the belief ``native`` (opponent to move); used once.
-    prescored = None
+
+    def opponent_queries_after(self, own_action, top):
+        """The opponent-model queries for the opponent's decision after our
+        `own_action`, from every state advanced by it without the view that
+        follows (a superset of the next belief): what to prefetch while the
+        opponent thinks. [] when there is no model or the step fails."""
+        scorer = NativeStateBelief.opponent_scorer
+        if scorer is None:
+            return []
+        nxt = self._native.advance_own_unfiltered(own_action)
+        if nxt in ('limit', 'empty'):
+            return []
+        return nxt.opponent_queries(scorer.window, top)[1]
 
     @property
     def weights(self):
@@ -524,10 +528,11 @@ class NativeStateBelief:
         restricted to the subset."""
         if NativeStateBelief.opponent_scorer is None or not hasattr(self._native, 'internal_logw'):
             return rng.sample(range(n), keep)
-        logw = self._native.internal_logw()
+        import numpy as np
+        logw = np.asarray(self._native.internal_logw())
         heavy = keep // 2
-        order = sorted(range(n), key=lambda i: (-logw[i], i))
-        top, rest = order[:heavy], order[heavy:]
+        order = np.argsort(-logw, kind='stable')   # heaviest first, ties by index
+        top, rest = order[:heavy].tolist(), order[heavy:].tolist()
         return top + rng.sample(rest, keep - heavy)
 
     @staticmethod

@@ -101,6 +101,25 @@ def carry_root_specs(rows_by_group):
     return None, out
 
 
+def cap_carried(current, carried, max_histories):
+    """At most ``max_histories`` retained histories: whole root groups, the
+    largest opponent reach first (ties by infoset), so the turn's setup
+    (records, coverage, belief prior: each per retained history) stays
+    bounded. Dropped groups' states can return as fresh sampled roots.
+    Returns (current, carried, histories dropped)."""
+    total = sum(len(g[1]) for g in carried)
+    if max_histories is None or total <= max_histories:
+        return current, carried, 0
+    kept, used = set(), 0
+    for g in sorted(carried, key=lambda g: (-g[3][0] / (1 << g[3][1]), g[0])):
+        if used + len(g[1]) <= max_histories:
+            kept.add(g[0])
+            used += len(g[1])
+    carried = [g for g in carried if g[0] in kept]
+    rows = {h for g in carried for h, _ in g[1]}
+    return [h for h in current if h in rows], carried, total - used
+
+
 def resolve_alphas(reaches):
     """C.3 resolve_distribution(...).alpha as floats, for groups whose
     opponent sequence reaches are the given dyadic (n, k) pairs."""
@@ -156,7 +175,8 @@ class IncrementalChessSession:
     gadget max_σ min_q E_q[v_J(σ)] + λ·KL(q‖p) with λ = kl_lambda (native
     tree only). The defaults are the paper's."""
     def __init__(self, *, evaluator, max_nodes=10000, k=2, seed=0, min_roots=256, workers=1,
-                 root_sampling='carry', fresh=None, root_gadget='resolve-maxmargin', kl_lambda=0.15):
+                 root_sampling='carry', fresh=None, root_gadget='resolve-maxmargin', kl_lambda=0.15,
+                 max_carry_histories=None):
         if (not callable(evaluator) or type(max_nodes) is not int or max_nodes < 2
                 or type(k) is not int or k < 1 or type(seed) is not int
                 or type(min_roots) is not int or min_roots < 1
@@ -171,6 +191,9 @@ class IncrementalChessSession:
         if not isinstance(self.fresh, FreshRootConfig):
             raise ValueError('fresh must be a FreshRootConfig')
         self.kl_lambda = float(kl_lambda)
+        if max_carry_histories is not None and (type(max_carry_histories) is not int or max_carry_histories < 0):
+            raise ValueError('max_carry_histories must be a non-negative integer or None')
+        self.max_carry_histories = max_carry_histories   # None: keep every retained history
         self._priors = {}
         self.evaluator, self.max_nodes, self.k = evaluator, max_nodes, k
         self.seed, self.min_roots = seed, min_roots
@@ -495,6 +518,7 @@ class IncrementalChessSession:
             if (ref_reset is None) == bool(reset) or (ref_reset is None and (
                     fast != ref_specs or [a for _, _, a, _ in carried] != [float(g.alternate_us) for g in ref_groups])):
                 raise AssertionError('carry_root_specs differs from the Fraction reference')
+        current, carried, carry_cut = cap_carried(current, carried, self.max_carry_histories)
         marks.append(('retain_groups', time.monotonic()))
         from analysis.obscuro_state_belief import _successor_record
         represented = [_successor_record('#', r[0], (), tuple(r[1]))
@@ -524,7 +548,7 @@ class IncrementalChessSession:
             priors, new_reaches = None, [(1, 0)]*len(sampled)
         marks.append(('sample', time.monotonic()))
         self._coverage = dict(retained_histories=len(current), retained_records=len(represented),
-                              covered_states=covered)
+                              covered_states=covered, carry_cut_histories=carry_cut)
         if self.root_sampling == 'carry-weighted':
             self._coverage.update(weighted_topup=weighted_topup)
         new_roots, new_infos = [], []
@@ -558,6 +582,7 @@ class IncrementalChessSession:
         select = random.Random(seed+7919).getstate()[1]
         tree = old_tree.next_turn(old_engine, engine, retained_specs, new_specs, perspective,
                                   self.max_nodes, list(select[:624]), select[624])
+        marks.append(('copy', time.monotonic()))
         retained = tree.node_count-len(new_specs)
         resolve_prior = dict([(g[0], a) for g, a in zip(retained_specs, alphas)]
                              + [(spec[6], spec[-1]) for spec in new_specs])
@@ -565,6 +590,7 @@ class IncrementalChessSession:
             belief_prior = self._belief_group_prior(belief, old_tree, carried, new_infos, sampled)
             if belief_prior is not None:
                 self._priors = belief_prior
+        marks.append(('belief_prior', time.monotonic()))
         self._apply_gadget(tree, resolve_prior)
         marks.append(('next_turn', time.monotonic()))
         del old_tree, old_engine

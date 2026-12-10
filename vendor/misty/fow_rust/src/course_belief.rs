@@ -890,12 +890,21 @@ pub struct CourseStateBelief {
     turn_white: bool,
     states: Vec<CState>,
     order: std::sync::OnceLock<Vec<u32>>,
+    fens: std::sync::OnceLock<Vec<Box<str>>>, // FEN per key-order index (lookups)
 }
 
 impl CourseStateBelief {
     fn with_states(&self, turn_white: bool, states: Vec<CState>) -> Self {
         CourseStateBelief { perspective: self.perspective, max_states: self.max_states, turn_white,
-                            states, order: Default::default() }
+                            states, order: Default::default(), fens: Default::default() }
+    }
+
+    /// FEN of each state in key order, for `index_of` (cached).
+    fn ordered_fens(&self) -> &[Box<str>] {
+        self.fens.get_or_init(|| {
+            let order = self.order();
+            order.par_iter().map(|&i| self.states[i as usize].node.pos.fen().into_boxed_str()).collect()
+        })
     }
 
     fn order(&self) -> &[u32] {
@@ -1105,7 +1114,7 @@ impl CourseStateBelief {
         }
         Ok(CourseStateBelief { perspective: perspective_white, max_states, turn_white: true,
                                states: vec![CState { node: Node::root(), logw: 0.0 }],
-                               order: Default::default() })
+                               order: Default::default(), fens: Default::default() })
     }
 
     /// Returns the next belief, "limit" (more than max_states) or "empty".
@@ -1392,8 +1401,12 @@ impl CourseStateBelief {
         let order = py.detach(|| self.order());
         let items = grouped(positions.into_iter()
             .map(|(board_fen, white, rights, ep)| PosKey { board_fen, white, rights, ep }.repr()).collect());
-        let target = (fen.to_string(), items);
-        order.binary_search_by(|&i| self.states[i as usize].node.sort_key().cmp(&target)).ok()
+        // Key order is (fen, items): the FEN range by cached strings, then
+        // the repetition items within it (usually one state).
+        let fens = py.detach(|| self.ordered_fens());
+        let lo = fens.partition_point(|f| &**f < fen);
+        let hi = lo + fens[lo..].partition_point(|f| &**f == fen);
+        (lo..hi).find(|&j| self.states[order[j] as usize].node.rel_items() == items)
     }
 
     /// Normalised opponent-model weights in key order (uniform: all equal).

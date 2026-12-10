@@ -258,6 +258,9 @@ def parse_args(argv=None):
     p.add_argument('--belief-memory-gb', type=float, default=0.5,
                    help='belief state cap at 1,150 B/state; a step peaks near 2.5 KB/state')
     p.add_argument('--max-nodes', type=int, default=1500000)
+    p.add_argument('--max-carry-histories', type=int, default=5000,
+                   help='retained histories carried into the next turn, largest opponent reach first '
+                        '(the setup costs per history; 0: none, -1: no cap)')
     p.add_argument('--emergency-seconds', type=float, default=15.0,
                    help='below this clock, play the fallback move without searching')
     p.add_argument('--margin-seconds', type=float, default=0.35)
@@ -337,11 +340,14 @@ def main(argv=None):
         evaluator = ChessEvaluator(args.stockfish, network=args.network)
         session = IncrementalChessSession(evaluator=evaluator, max_nodes=args.max_nodes, seed=seed,
                                           min_roots=args.min_roots, workers=args.workers,
+                                          max_carry_histories=(None if args.max_carry_histories < 0
+                                                               else args.max_carry_histories),
                                           **session_root_kwargs(args))
         record(kind='identity', profile='obscuro-tournament', seed=seed, workers=args.workers,
                root_sampling=args.root_sampling, fresh=(args.fresh_weighted, args.fresh_uniform),
                root_gadget=args.root_gadget, kl_lambda=args.kl_lambda,
                max_states=max_states, max_nodes=args.max_nodes, search_seconds=args.search_seconds,
+               max_carry_histories=args.max_carry_histories,
                time_plan=args.time_plan, search_cap=args.search_cap, time_reserve=args.time_reserve,
                evaluator=evaluator.identity(), python=sys.version.split()[0],
                rayon=os.environ.get('RAYON_NUM_THREADS'))

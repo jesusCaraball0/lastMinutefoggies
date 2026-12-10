@@ -20,8 +20,14 @@ OUT=out/experiments/ab-$TAG
 SF=$ROOT/out/external/stockfish14/src/stockfish
 source .venv/bin/activate
 export PYTHONPATH="$ROOT/vendor/misty/src:$ROOT" FOW_STOCKFISH="$SF"
-python -c "import fow_rust as f; f.CourseStateBelief.advance_own_unfiltered" 2>/dev/null \
-    || { echo "engine out of date: run ./mm once first"; exit 1; }
+# Rebuild the Rust engine whenever its sources changed since the last build here
+# (e.g. after git pull), so the match never runs new Python on an old engine.
+STAMP=out/.fow_rust_built
+if [ ! -f "$STAMP" ] || [ -n "$(find vendor/misty/fow_rust/src vendor/misty/fow_rust/Cargo.toml -newer "$STAMP" 2>/dev/null | head -1)" ]; then
+    echo "building the Rust engine (a few minutes)"
+    (cd vendor/misty/fow_rust && env -u CONDA_PREFIX maturin develop --release --locked)
+    mkdir -p out && touch "$STAMP"
+fi
 
 mkdir -p "$OUT"
 python - "$MODEL" "$FLAGS" "$OUT/roster.json" <<'EOF'

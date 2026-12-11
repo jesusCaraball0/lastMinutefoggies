@@ -50,7 +50,7 @@ evaluator settings and remaining certification gaps. Main `9790a19` is integrate
 
 Compare versions under **tournament conditions**, not shortened budgets:
 the shipped driver (`bots/obscuro_native/tournament.py`) with its defaults
-(7 s search cap since 2026-12-10, 5 s before; 4 GiB memory limits), the course clock **180+2**, and **2 CPUs
+(5.5 s search cap since 2026-12-11; 7 s on 2026-12-10, 5 s before; 4 GiB memory limits), the course clock **180+2**, and **2 CPUs
 per bot** (pin each side, e.g. `taskset -c 0,1` / `taskset -c 2,3`, or the
 gVisor container from `OPTIMIZATIONS.md` benchmark C). Play colour-paired
 games with `experiments.obscuro.match --base-time 180 --increment 2

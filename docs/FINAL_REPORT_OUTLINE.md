@@ -745,6 +745,56 @@ decisions). We re-simulated every replay through the course referee to rebuild
 each mover's own observations, and none was rejected. Following our standing
 rule, the processed arrays are cached so that later runs load them directly.
 
+**Architecture.** The model is an encoder-only transformer [Vaswani et al.,
+2017] over 64 tokens, one per square. Each token sums three things:
+- one learned embedding per history slot of what the mover saw on that square
+  in each of its last 8 views (15 symbols: 12 pieces, empty, unseen, padding);
+- a projection of 16 flags marking the origins and destinations of the
+  mover's last 7 moves and whether the square is a legal origin or
+  destination now;
+- a learned square embedding.
+
+Folding time into the token instead of using 512 time × square tokens makes
+attention 64× cheaper, which matters because the model runs on hundreds of
+hypothetical boards per opponent move on 2 CPUs. The trunk has 10 pre-norm
+blocks [Xiong et al., 2020] with width 256, 8 heads, a GELU MLP of width 1,024
+[Hendrycks & Gimpel, 2016], no biases and no dropout.
+
+Each attention layer adds a position-dependent bias to its scores. This is
+smolgen, from Leela Chess Zero's transformer networks [Monroe & Chalmers,
+2024]. Each square is compressed to 32 features, a dense layer turns them into
+a 256-dimensional board summary, and each head maps that summary through a
+64×64 template dictionary, shared by all layers and initialised to zero, to
+get its own 64×64 bias. Leela reports that smolgen gains more strength than
+extra depth. In our model it learned rank-and-file, diagonal and knight-jump
+heads by itself. It accounts for 59% of the parameters but only about 16% of
+the FLOPs.
+
+The output is a bilinear from × to head, the same factorisation Leela uses for
+its policy: each square gets a "from" query and a "to" key, and their dot
+products give 4,096 move logits. A softmax over the mover's legal moves only
+gives the conditional probability π(move | board) that the belief needs. This
+head costs 131k parameters, where a flat head would need 67M. At inference a
+2% uniform floor ensures one surprising move cannot zero out the true board.
+In total the model has 19,706,880 parameters and needs about 1.27 GFLOP per
+forward pass.
+
+**Optimisation.** The loss is cross-entropy of the played move over legal
+moves. That is exactly the quantity the belief multiplies by, so the training
+objective and the use coincide. The optimisers are:
+- Muon (orthogonalised momentum) [Jordan et al., 2024] for the 2-D weight
+  matrices of the blocks and the move head, with the RMS-matching scale of Liu
+  et al. [2025] so that one schedule drives both optimisers;
+- AdamW [Loshchilov & Hutter, 2019] for embeddings, norms, the flag projection
+  and smolgen's shared map, with weight decay 0.01.
+
+Training used 500 warmup steps, cosine decay, gradient clipping at 1, batch
+256 and bf16 on the Mac mini's GPU. fp16 overflowed to NaN about an hour into
+the first run, most likely in the pre-norm residual stream or the uncapped
+smolgen bias; we switched to bf16 and scaled the move-head query before the
+dot product. A temperature fitted on validation afterwards came out at
+1.006–1.033, so the raw model was already calibrated.
+
 The 19.7M-parameter transformer (§3.2.4) trains with Muon on its 2-D weight
 matrices and AdamW on the rest. We used a cosine schedule, batch 256, two
 passes over the data per run, and bf16 on the Mac mini's GPU. fp16 overflowed
@@ -1220,7 +1270,24 @@ Confounders to state:
 - opowell/obscuro-chess @ 008841f (public JS Obscuro).
 - Stockfish 14 + NNUE nn-3475407dc199.
 - PPO; PSRO; PCFR+ / Regret Matching+; GT-CFR (Player of Games).
-- Leela Chess Zero smolgen; Muon optimizer; ONNX Runtime.
+- Vaswani, A., et al. (2017). Attention is all you need. NeurIPS.
+- Xiong, R., et al. (2020). On layer normalization in the Transformer
+  architecture. ICML.
+- Hendrycks, D., & Gimpel, K. (2016). Gaussian error linear units (GELUs).
+  arXiv:1606.08415.
+- Monroe, D., & Chalmers, P. A. (2024). Mastering chess with a transformer
+  model. arXiv:2409.12272 (Leela Chess Zero; smolgen and the bilinear policy
+  head). [verify author list]
+- Jordan, K., et al. (2024). Muon: an optimizer for hidden layers in neural
+  networks. Blog post, kellerjordan.github.io/posts/muon.
+- Liu, J., et al. (2025). Muon is scalable for LLM training. arXiv:2502.16982
+  (RMS-matched update scale).
+- Loshchilov, I., & Hutter, F. (2019). Decoupled weight decay regularization
+  (AdamW). ICLR.
+- Bertram, T., Fürnkranz, J., & Müller, M. (2022). Supervised and
+  reinforcement learning from observations in Reconnaissance Blind Chess.
+  IEEE CoG (inspired our wide CNN baseline). [verify venue]
+- ONNX Runtime (int8 dynamic quantisation).
 - The other team's "Search at the root" presentation (fresh roots, KL gadget,
   belief oracle numbers).
 - Course arena and referee.

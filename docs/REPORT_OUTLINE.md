@@ -264,50 +264,92 @@ Misty used fixed iteration budgets and the paper a flat 5 s per move, but the ar
 
 We rejected a post-hoc "don't hang the piece" veto, because it is the kind of hand-written override that produced Misty's king-losing prune and the paper forbids changing the move after purification. We rejected a watchdog that kills slow turns because it treats the symptom; we fixed the slow turns at their cause instead. We kept depth-1 leaves as the paper does, since depth 2–4 did not reduce the fog-capture losses (19–24 of 38 vs 23).
 
-### 3.3 Training, data and compute
+### 3.3 Training, data, and compute
 
-- **Datasets** (all scraped from the course arena API with `download_games.py`; no
-  self-play data in the final bot):
-  - **Supervised/RL corpus:**
-    - 61,445 replay files (Sep 19 – Oct 25), selected by current team Elo ≥ 1800.
-    - 61,391 usable games; 5,946,121 move labels; 15 teams, 138 team-versions.
-    - Two teams contribute 46% of appearances.
-    - Split: 55,250 train / 6,141 val games (5.35M / 595k positions)
-      (`EXPERIMENT_HISTORY.md`, cross-experiment audit).
-  - **Opponent-model corpus:**
-    - 210,850 games where at least one side is rated ≥ 1700; ~13.7M decisions, only
-      moves by movers rated ≥ 1700.
-    - Split by game 98/1/1 (~137k val and test decisions).
-    - Cached as `.npz`. Every replay was re-verified against the referee; bad replays
-      skipped.
-  - **Held-out arena audit set:** 137 games from Nov 12 (RL stage 113).
-- **Opponent-model training:**
-  - Muon (2-D weights) + AdamW; lr 0.01 / 1.5e-4 picked from three 10-minute tests;
-    batch 256, bf16 (fp16 overflowed to NaN), cosine schedule, 2 passes.
-  - big_v1: Mac mini, 9.1 h, ~765 ex/s, test nll 1.915 (uniform 3.351), top-1 42.7%,
-    top-5 77.6%.
-  - big_v2: continuation, val 1.794.
-  - big_v3: fine-tune at half the LR, 9 h, val 1.75 / test 1.76, top-1 46%,
-    top-5 81%, train 1.69 (memorization beginning).
-- **Earlier learning compute:**
-  - Supervised CNNs and the 50-epoch residual/boosted/wide runs on the MIT ORCD
-    cluster.
-  - PPO and PSRO: 5,000 updates, 80,000 training games + 106k evaluation games,
-    NVIDIA L40S, 16-core CPU jobs (RL stage 79, `docs/CLUSTER.md`).
-  - **TODO**: total GPU/CPU hours (estimate from job logs).
-- **Development compute:**
-  - Apple Silicon MacBook (M4) and Mac mini (24 GB) for matches and training.
-  - Linux 4-vCPU containers for benchmark A.
-  - A gVisor Docker container (2 CPUs, 4 GB) to mimic the arena.
-  - Each 20-game 180+2 match takes about 3.5 h.
-- **Competition-time compute:**
-  - 2 CPUs, 4 GiB.
-  - Search ≤ 5.5 s per move plus belief time; about 1M tree nodes and about 25–30k
-    SF evaluations per move.
-  - The model is about 1 s per 256 boards, mostly on the opponent's time.
-  - Peak RSS about 2.6 GB.
-  - The arena machine runs about 2× slower than the Macs outside search (10 s moves
-    there vs about 5 s locally).
+The final bot plays with no learned policy. Its only trained component is the
+opponent model, which weights the belief. All training data came from the
+course arena's public replay API; none came from self-play. Development ran on
+two Apple Silicon Macs (a 10-core MacBook and a 24 GB Mac mini), plus a gVisor
+Docker container with 2 CPUs and 4 GB that mimics the arena. Local evaluation
+matches were played one game at a time at 180+2, about 3.5 hours per 20 games.
+In competition the bot has 2 CPUs, about 4 GiB and the 180+2 clock. Per move it
+searches for at most 5.5 s, which is about 1M tree nodes and 25–30k Stockfish
+leaf evaluations. Its belief holds at most 466,844 boards, and peak memory is
+about 2.6 GB per game.
+
+#### 3.3.1 End-to-end learned policies (abandoned)
+
+Our first approach learned the policy directly. The supervised corpus was
+61,445 arena replays (September 19 to October 25), filtered to teams rated
+1800 or more. That gave 61,391 usable games and 5.95M move labels from 15 teams
+and 138 team versions, split 55,250 / 6,141 games for training and validation.
+Two teams contributed 46% of appearances, which later mattered. We swept
+feedforward against recurrent CNNs, optimisers, learning-rate schedules,
+normalisation and residual depth. The full-data runs, on the MIT ORCD cluster,
+ranged from an 851k-parameter residual network to a 2.15M-parameter plain CNN.
+Held-out top-1 accuracy rose from 31.15% to 34.88% with a 1,819-plane history
+encoding, and to 36.45% with a wide joint move-and-outcome model.
+
+We then trained these networks with PPO on an NVIDIA L40S, with 16-core CPU
+jobs generating games. The PPO actors scored 69–79% against their supervised
+starting points, but the critic never learned useful values: its outcome
+predictions correlated 0.90 with the previous batch of games and 0.14 with the
+current one. The longest run (wide network, Adam, 5,400 updates over about
+86,400 games) raised its score against the frozen incumbent from 53.5% to
+78.5%. Against a broader population, however, it scored only 50.79%, and 57% of
+its late wins as Black were the same 7-ply trap. PSRO did not fix this: 10
+rounds of 500 updates, a 23-policy population, 80,000 training games and
+26,430 payoff and selection games produced no new champion (56.84% against
+59.55% for an older wide policy on a common 19-opponent set).
+
+We stopped when our best learned policies met a search bot. Against Misty they
+lost 1–22–1 and 0–22–2. In 39 of 45 losses a surviving move existed, but the
+policy could not see the hidden attacker. Our diagnosis had four parts. The
+training and evaluation opponents rewarded narrow specialisation. The critic
+chased noise. The network modelled hidden state only implicitly. And the
+reward (win, loss, small draw bonus) did not match the leaderboard score.
+Learned corrections to Misty's search were no more successful. We tried learned
+world weights, leaf blends, root tie-breaks, a reranker and an online PPO
+controller (stopped at update 354 of 1000, after 22,656 games). None survived a
+confirmation match, so all later work kept search with frozen Stockfish leaves.
+[verify: total cluster GPU/CPU hours]
+
+#### 3.3.2 The opponent model
+
+The opponent model was the one learned component worth keeping, because it
+does a narrower job: predicting moves, not choosing them. Its data are 210,850
+arena games in which at least one side was rated 1700 or more, taken from the
+leaderboard snapshot of December 8. From these we kept only moves by players
+rated 1700 or more: about 13.7M decisions, split 98/1/1 by game (128,559 test
+decisions). We re-simulated every replay through the course referee to rebuild
+each mover's own observations, and none was rejected. Following our standing
+rule, the processed arrays are cached so that later runs load them directly.
+
+The 19.7M-parameter transformer (§3.2.4) trains with Muon on its 2-D weight
+matrices and AdamW on the rest. We used a cosine schedule, batch 256, two
+passes over the data per run, and bf16 on the Mac mini's GPU. fp16 overflowed
+to NaN, which we traced to the move head and fixed by scaling its query. We
+chose the learning rates from three 10-minute sweeps on the MacBook, then
+trained in three warm-restarted runs of about 9 hours each, halving the
+learning rate each time. Test log-loss went from 1.915 nats (top-1 42.7%) to
+1.800 (45.3%) and finally 1.762 (46.1%, top-5 81.6%), against 3.351 for a
+uniform choice over legal moves. Training loss for the last run was 1.69,
+slightly below validation, which suggests memorisation was beginning and more
+data, not more passes, is the next lever. On 83 games played after the data
+snapshot, the final model scored 1.741 nats, so it had not drifted.
+
+For deployment we export the model to ONNX and quantise it to int8 (24 MB). This
+costs 0.004 nats and keeps 94.9% top-move agreement with the full-precision
+model. It runs on CPU in batches of 32 at about 1 s per 256 boards, mostly
+during the opponent's turn. Total training compute was about 27 hours on one
+Mac mini, small next to the end-to-end phase.
+
+| Run | Init | LR (Muon / AdamW) | Wall time | Test NLL | Top-1 | Top-5 |
+|---|---|---|---:|---:|---:|---:|
+| big_v1 | scratch | 0.01 / 1.5e-4 | 9.1 h | 1.915 | 42.7% | 77.6% |
+| big_v2 | big_v1 | 0.005 / 7.5e-5 | 9.0 h | 1.800 | 45.3% | 80.7% |
+| big_v3 | big_v2 | 0.0025 / 3.75e-5 | 8.9 h | 1.762 | 46.1% | 81.6% |
+
 
 ## 4. Development and competition submissions
 

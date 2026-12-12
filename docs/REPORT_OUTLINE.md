@@ -119,6 +119,30 @@ cross-reference with the repo.
 
 Mention that the paper's appendix letters (C.1, C.5, …) can be cited as references,
 but each must come with the plain-terms description above the first time it appears.
+
+### 2.3 What Misty already had from Obscuro, and what we added
+
+Source: our audit of Misty v1.6 against the paper (`docs/obscuro_parity.md`, "Paper-to-code
+audit matrix" and "What the actual native v1.6 profile does").
+
+| Obscuro component | What Misty v1.6 already had | What we had to fix or add |
+|---|---|---|
+| Belief over boards | Enumerates every board consistent with what it has seen, capped at 500,000; past the cap it is silently approximate | Memory-budget cap with heaviest-first + uniform subsampling, exact replay and repair when the belief empties, explicit "exact vs approximate" status; later the history-tree belief and scoring each query once per move |
+| Root sampling | 32 boards sampled uniformly per move | Paper's minimum of 256 roots: keep every compatible board from last move's tree first, then top up (Misty capped instead of topping up). Later: half the top-up drawn by our opponent model, half uniform |
+| Knowledge-limited subgame (KLUSS) | Present with two knowledge steps, but the cutoff was one step too wide, and the scope only limited which leaves were expanded, not what the solver optimised | Paper's strict cutoff, and scope enforced in solving as well as expansion |
+| Tree reuse between moves | Code existed but was **switched off** in the shipped settings; it capped carried roots and mixed old and new solver state | Turned on and rebuilt: explicit old-to-new node mapping, the previous strategy frozen as a separate "blueprint", solver state reset by explicit rules; native incremental tree in Rust |
+| Previous values per opponent information set | Approximated per board; one history's value could overwrite another's | Aggregated per opponent information set, as the paper does |
+| Reach gifts | **Missing** (the code left it as a TODO and subtracted one global margin) | Implemented per information set; the native scale then turned out about 8× too small and was fixed |
+| Resolve gadget | Approximate: a per-board "follow or exit" helper rather than the paper's root game; the root-probability formula was right | Paper's Resolve root game, checked by exact solving |
+| Maxmargin + blend | Approximate: put all weight on the single worst board, with an optional hard switch | Paper's Maxmargin root game and the continuous blend between the two gadgets |
+| Solver (PCFR+) and growing tree (GT-CFR) | Present: PCFR+ updates, tree growth with a PUCT-style score, about 2,000 expansions per move | Kept; checked against the reference solver. Then the systems work took search from about 2,000 to over a million nodes per move (one solver + two expander threads, in-process Stockfish, memory work) |
+| Leaf evaluation | An evaluator existed | Stockfish 14 at depth 1, converted with tanh(centipawns / 600), per the paper |
+| Purification / commit | Renormalised instead of moving dropped probability to the top move; by default played a single move; hand-written safety guards (material guard, catastrophe pruning, severity boost) could override the solver's move | Paper's rule (top move plus up to two stable moves, mass moved to the top move), driven by the gadget's actual state, no hand-written overrides |
+| Time management | Fixed iteration budgets | Tournament driver: per-move budget from the clock, learned overrun, emergency reserve |
+
+Not in Obscuro at all, added on top: the opponent-model transformer, the KL root gadget
+that uses belief-mass priors, carry-weighted root sampling, opponent-time prefetch,
+and the belief speed work (§3.2, §3.4).
 - **Misty** (github.com/brianhliou/misty, commit `5ba2c31`): an open-source FoW engine
   with a Rust belief tracker and search tree. **Our Obscuro is built on Misty's
   code:** `vendor/misty/` is the editable engine (GPL-3.0-or-later license kept), and

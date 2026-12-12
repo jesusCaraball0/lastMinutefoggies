@@ -226,375 +226,43 @@ Per move (`bots/obscuro_native/tournament.py`):
 
 ### 3.2 Key design choices and contributions
 
-Each subsection below follows the same pattern: what was there before, how the new
-version works, why it should help, how it interacts with the rest of the bot, its
-trade-offs, and the evidence. All matches are 180+2, colour-paired, one game at a
-time, unless stated otherwise. Scores are from the first-named bot's side.
+Each subsection says what was there before, how our version works, why it should help, how it interacts with the rest of the bot, its trade-offs and the evidence. Matches are 180+2, colour-paired and played one game at a time unless stated otherwise.
 
 #### 3.2.1 Belief: exact when it fits, sampled and repaired when it doesn't
 
-**Before.** Misty tracks every board consistent with what it has seen, but caps the
-set at 500,000. Past the cap it keeps a uniform random subset and carries on, with
-nothing marking the belief as no longer exact. Its belief updates also ran in Python
-at first. Updating 1.4k boards to 30k took 51 s (15 s with a fast path), and 22.7k
-to 381k took 235 s.
-
-**How it works now.** The belief is a native Rust structure (Akshat's port), so the
-same two updates take 0.02 s and 0.26 s. The cap is set from a memory budget
-(about 467k boards). The belief knows whether it is exact or sampled. When a step
-would overflow, it first probes how much the step will grow on 256 random parents,
-then advances only a subset of parents sized to fill the cap. With the opponent
-model, that subset is the heaviest half by model weight plus a uniform draw from the
-rest. If a sampled belief later contradicts an observation and empties, recovery
-goes in three steps, each with its own time limit:
-
-1. Exact replay from the last exact belief (2 s).
-2. Sampled re-derivation (2 s).
-3. Repair: the kept boards are edited to match what is visible now, with hidden
-   pieces moved or swapped to fit.
-
-**Why it should help.** Every later component works from the belief: root sampling,
-the subgame, the KL prior and the opponent model. If the belief loses the true board
-or stalls the clock, nothing downstream can make up for it.
-
-**Interactions.** The cap is the main interaction. The bigger the belief, the more
-boards the opponent model must score, the larger the prefetch, and the more memory
-competes with the search tree under the arena's 4 GiB limit.
-
-**Trade-offs.** Exactness against memory and time. A sampled belief can drop the
-true board. Repaired boards are only approximately consistent with the game's
-history.
-
-**Evidence.**
-- Before the cap logic, the exact belief passed 3.27M boards (3.5 GB) in 2 of 4
-  games against Misty, and both were forfeits. With sampling, replays of all those
-  match games at 20k–100k caps survived on 31 of 32 sides.
-- Bounded steps fixed a game lost on time at ply 39.
-- Resampling at the cap recovered 2 of 3 recorded stalls (exact replay had taken
-  20 s, 262 s and over 186 s) in 2–20 s.
-- Repair took mid-game belief breakdowns from 4 of 20 sides to 0 of 20 on the 10
-  biggest-belief games, and the slowest belief step from 60 s to 5 s.
-- Keeping the heaviest boards at the cap: a uniform subset had dropped the true
-  board in 2 of the 38 fog-capture positions in §3.2.4.
+Misty tracks every board consistent with its observations but silently keeps a uniform random subset once the set passes 500,000, and its early Python updates were slow (22.7k to 381k boards took 235 s). Our belief is a native Rust structure (Akshat's port, 0.26 s for the same update) with a cap of about 467k boards set from the memory budget, and it records whether it is exact or sampled. Before a step that would overflow, it probes growth on 256 parents and advances only a subset sized to fill the cap; with the opponent model, that subset is the heaviest half plus a uniform draw. If a sampled belief later empties, it tries exact replay (2 s), then sampled re-derivation (2 s), then repair, which edits kept boards to match what is visible now. Every later component reads the belief, so losing the true board or stalling the clock cannot be made up downstream. The cap is the main interaction: a bigger belief means more model scoring, a bigger prefetch and less memory for the search tree under the arena's 4 GiB limit. The cost is that a sampled belief can drop the true board and repaired boards are only approximately consistent. Before sampling, the exact belief passed 3.27M boards in 2 of 4 games against Misty and both were forfeits; with sampling, replays survived on 31 of 32 sides. Repair cut mid-game breakdowns from 4 of 20 sides to 0 of 20 and the slowest belief step from 60 s to 5 s.
 
 #### 3.2.2 Making Obscuro's pieces match the paper
 
-**Before.** Misty's version of each Obscuro component was approximate, switched off
-or missing (table in §2.3).
-
-**How it works now.** Each component was rewritten against an exact reference solver
-(§2.2), and the full matches then exposed further native bugs:
-
-- **Reach gifts were about 8× too small.** The credit for the opponent's past
-  mistakes was taken at an earlier decision point without dividing by that point's
-  reach. In the inspected position, the opponent's "opt-out" value after a blunder
-  stayed near +0.9 instead of about 0.47, which made most safety margins badly
-  negative. The credit is now normalised.
-- **Tree reuse counted histories instead of distinct boards.** Top-up sampling
-  thought the old tree covered more than it did. In one case only 2,282 of 3,601
-  possible boards were in the solve, with no sampling to fill the gap.
-- **The first move was not searched the paper's way.** It now uses the starting
-  position as a one-leaf blueprint, with the same gadgets and purification.
-- **Purification renormalised.** It now moves the dropped probability onto the top
-  move: 0.6/0.3/0.1 with the last move unstable now gives the paper's 0.7/0.3, not
-  2/3 and 1/3.
-- **Logging could forfeit games.** Logging the belief's length built a record per
-  board, about 190 s at 1.9M boards.
-- **Misty's hand-written guards were removed.** Its final "catastrophe prune" turned
-  a move with zero king risk into one with 100% risk. Fresh searches in 11
-  historical positions all found the safe move, and the prune replaced it with the
-  losing one every time. The cause: king-losing boards carried zero "material
-  severity", so the material filter preferred them.
-
-**Why it should help.** The paper's safety guarantees (the re-solved strategy is no
-more exploitable than the previous one) only hold if the gadgets, gifts and
-purification are what the paper says.
-
-**Interactions.** Gifts and coverage feed the root gadget. Purification sits between
-the solver and the played move. Removing the guards means the solver's move is
-always the one that is played.
-
-**Trade-offs.** Without the guards there is no backstop against an obvious material
-blunder. We chose the paper's no-veto rule (§3.2.9).
-
-**Evidence.** Before these fixes: 3-0-1 against Misty in the first batch, plus 2
-forfeits. After them: 9-1-2 against original Misty at 5 s per move (79.2%, 95% CI
-59–99%), no failures, and 10-0 against a uniform random mover at 1 s per move.
+Misty's version of each Obscuro component was approximate, switched off or missing (§2.3). We rewrote each against an exact reference solver (§2.2), and full games exposed further native bugs. The credit for the opponent's past mistakes (reach gifts) was about 8× too small because it was not normalised by reach, so after an opponent blunder its opt-out value stayed near +0.9 instead of about 0.47 and most safety margins went negative. Tree reuse counted histories rather than distinct boards, so in one position only 2,282 of 3,601 possible boards were solved. Purification renormalised instead of moving dropped probability onto the top move, the first move was not searched the paper's way, and logging the belief's length cost about 190 s at 1.9M boards. We also removed Misty's hand-written guards: in 11 historical positions, fresh searches all found a move with zero king risk, and Misty's final "catastrophe prune" replaced it with one that lost the king on every board, because king-losing boards carried zero "material severity". These fixes matter because the paper's guarantee, that a re-solved strategy is no more exploitable than the last, only holds if gifts, gadgets and purification are as specified. The trade-off is losing any backstop against an obvious blunder, which we accepted (§3.2.9). Before the fixes we went 3-0-1 against Misty with 2 forfeits; after them, 9-1-2 against original Misty at 5 s per move (79.2%, 95% CI 59–99%) and 10-0 against a random mover.
 
 #### 3.2.3 Systems: about 600× more search per move
 
-**Before.** The paper-configured engine in Python with exact fractions managed 1,369
-nodes per 5 s move. Misty itself stopped at 2,000 expansions per move.
-
-**How it works now.**
-
-| Stage | Nodes per 5 s move |
-|---|---:|
-| Starting point (Python, exact fractions) | 1,369 |
-| 14 Python fixes: floats on the hot path (exact only at commit), one-parse child construction, releasing Python's global lock during native passes, a lean Stockfish client, vectorised root optimisers, native conditional values (with a leaf-value bug fix), the solver thread owning the tree | 31,849 |
-| Search tree in Rust + native carryover + dense solver pass | 408,118 |
-| Node memory 2.1 KB → 0.5 KB, cap 1.5M nodes | 1.0–1.5M (Mac) |
-| Expander fed between solver half-passes, faster carryover setup | 0.97–1.21M (Mac) |
-| Arena-like sandbox (gVisor, 2 CPUs), before | 342k |
-| + one pipe write per Stockfish query, Stockfish clock patch | 377–410k |
-| + Stockfish in-process, syscall-free clock | **834k** |
-| Paper (6-core desktop) | 1,070,552 |
-
-**Why it should help.** GT-CFR converges with iterations, and its tree grows with
-expansions. At 1–30k nodes the solver could not look past the first couple of plies
-(mean max depth 2.2 at baseline, 8.0 after the Python fixes, 10–12 in Rust).
-
-**Interactions.** Node memory competes with the belief and the opponent model for
-the 4 GiB limit. Faster carryover setup matters because it is paid every turn before
-search starts.
-
-**Trade-offs.** A 1.5M node cap bounds memory, but long searches stop growing at
-the cap. Two expanders, the paper's setting, beat one at 2 CPUs (813k vs 653k nodes,
-+25% expansions) at the cost of fewer solver iterations (1,116 vs 2,162).
-
-**Evidence.**
-- v1–v4 (memory and node-cap work), 60 games, three at a time: 13.5–6.5, 8–12,
-  8–12. Net zero, because under that load every version ran at about 400k nodes, so
-  the larger cap rarely mattered. Throughput, not memory, was the limit.
-- The arena log showed only about 117k nodes per move: slower cores plus the gVisor
-  sandbox.
-- Inside gVisor at 2 CPUs, v7 (in-process Stockfish) vs v4: 9.5–3.5 over 13 games
-  (about 766k vs 350k nodes per move). Without gVisor the two were even, 9–11,
-  which is the expected control.
+The paper-configured engine in Python with exact fractions managed 1,369 nodes per 5 s move, and Misty itself stopped at 2,000 expansions. Fourteen Python fixes raised this to 31,849 nodes: floats on the hot path, releasing Python's global lock during native passes, a lean Stockfish client, and a leaf-value bug fix among them. Moving the search tree and carryover into Rust gave 408k, and shrinking nodes from 2.1 KB to 0.5 KB with a 1.5M cap gave 1.0–1.5M on a Mac. Inside an arena-like gVisor sandbox with 2 CPUs the same build fell to 342k; running Stockfish in-process and reading the clock without system calls brought it to 834k, against the paper's 1.07M on a 6-core desktop. More nodes should help because GT-CFR converges with iterations and grows its tree with expansions: mean maximum depth went from 2.2 at baseline to 10–12 in Rust. Node memory competes with the belief and the model for 4 GiB, and carryover setup is paid every turn before search. Two expanders, the paper's setting, beat one at 2 CPUs (813k vs 653k nodes) at the cost of half the solver iterations. The memory work alone (v1–v4, 60 games) was net even, because under load every version ran at about 400k nodes, which showed throughput was the limit. The in-process build then beat v4 9.5–3.5 over 13 games inside gVisor (766k vs 350k nodes), but was even, 9–11, outside it, which is the expected control.
 
 #### 3.2.4 The transformer opponent model
 
-**Before.** Every board in the belief was equally likely: the opponent was assumed to
-pick uniformly among legal moves.
+Before this, every board was weighted as if the opponent moved uniformly at random. Our model predicts the opponent's move from the opponent's own last 8 views and moves. It is a 10-layer transformer over 64 square tokens (width 256, 8 heads, a learned attention bias and a bilinear from-to head), trained on 13.7M decisions from 210,850 arena games with at least one side rated 1700+, and runs as a 24 MB int8 ONNX file on 2 threads. As the belief advances, each board's weight is multiplied by the probability of the opponent's move; only the 256 heaviest boards are scored and the rest get uniform odds. Another team's oracle test showed that a better belief beats more compute, and real fog-of-war players move far from uniformly. The model never runs inside the search; it only changes belief weights, which feed root sampling, the KL prior and the choice of boards to keep at the cap. Scoring costs 0.6–1.2 s per 256 boards, which comes out of the search budget unless the prefetch hides it. The final model reaches a test log-loss of 1.76 nats per move against 3.35 for uniform, with 46% top-1 and 81% top-5 accuracy, and int8 picks the same top move as fp32 94.9% of the time. In replayed games the true board's weight rose a median 10.5× and it was among the sampled roots 87% of the time, against 36% with uniform sampling. In 38 positions where we lost a queen or rook to an unseen defender, the old bot repeated the losing capture 23 times and the model version 12, while extra search time gave 19–24.
 
-**How it works now.** The model predicts the opponent's move from what the opponent
-could see. Its input is the opponent's own last 8 views and moves. Its output is a
-probability for each (from-square, to-square) pair over the legal moves.
+#### 3.2.5 Getting the model's weights into the search
 
-- **Architecture:** 64 square tokens, 10 layers, width 256, 8 heads, a learned
-  attention bias (smolgen), and a bilinear from-to head. Black is mirrored, and the
-  temperature is fitted (about 1.0).
-- **Training data:** 210,850 arena games where at least one side was rated 1700+,
-  about 13.7M decisions, split by game.
-- **Deployment:** int8 ONNX on 2 threads, 24 MB.
-- **Weighting:** each board's weight is multiplied by π(opponent's move) as the
-  belief advances. Several histories reaching one board add.
-- **Cost control:** only the 256 heaviest boards are scored. Every other board gets
-  uniform odds, with a floor of 0.02.
-
-**Why it should help.** Another team's oracle test showed that a better belief beats
-more compute. Fog-of-war players move very non-uniformly, and attention links
-distant squares in one layer.
-
-**Interactions.** The model never runs inside the search. It only changes belief
-weights, which feed root sampling, the KL prior (§3.2.5) and the cap's choice of
-boards to keep.
-
-**Trade-offs.** Scoring takes 0.6–1.2 s per 256 boards, and that comes out of the
-search budget unless the prefetch hides it (§3.2.6). Memory: batches of 256 left
-500–650 MB of peak memory, so batches are now 32 (same speed, about 0.5 GB less).
-
-**Evidence.**
-- **Prediction quality:**
-
-  | Model | Test log-loss (nats/move) | Top-1 | Top-5 |
-  |---|---:|---:|---:|
-  | Uniform over legal moves | 3.351 | | |
-  | big_v1 | 1.915 | 42.7% | 77.6% |
-  | big_v3 (final) | 1.76 | 46% | 81% |
-
-  int8 vs fp32: log-loss +0.004, and the top pick agrees 94.9% of the time.
-- **Belief test** (4 replayed games, big_v1): the true board's weight rose a median
-  10.5× over its uniform share. It was favoured at 86% of checkpoints and sat in the
-  top 9% of boards on average. In beliefs over 64 boards, the true board was in the
-  sampled roots 87% of the time vs 36% with uniform sampling.
-- **Fog captures:** in 38 replayed positions where we lost a queen or rook to an
-  unseen defender, the deployed bot repeated the losing capture 23 times and the
-  model version 12. More search (depth 2–4 or 10 s) gave 19–24, so time did not fix
-  it. The share of belief boards where the real recapture exists went 9→87%,
-  24→88% and 43→98% in traced positions.
-- **big_v3 vs big_v2:** 17.5/40, no detectable difference. We kept big_v3 for its
-  better log-loss.
-
-#### 3.2.5 Getting the model's weights into the search (three iterations)
-
-**Before.** Obscuro samples roots uniformly, and its Resolve/Maxmargin gadgets give
-every root equal reach. Belief weights never reach the solver.
-
-**How it works now.** We tried three designs:
-
-1. **Fresh roots + KL gadget.** Draw 256 new roots each move (half by weight, half
-   uniform) and use a KL-regularised root gadget whose prior is the belief weight.
-   This drops tree reuse.
-2. **Carry-weighted.** Keep tree reuse and Resolve/Maxmargin, but draw half of the
-   top-up roots by weight. Every root keeps reach 1, so the gadget's guarantee is
-   unchanged.
-3. **Final: carry-weighted + KL with belief-mass priors.** As in 2, but the gadget is
-   KL (λ = 0.15), and each root group's prior is the summed model weight of the
-   boards it holds. Groups whose boards have left the belief get the smallest
-   positive mass (0 such groups in tests).
-
-**Why it should help.** In design 2 the model only picked which boards filled the
-top-up. That had no effect on 54% of moves (belief ≤ 256 boards) and none on 33%
-(no top-up needed). Only a KL prior turns probabilities into search weight. In the
-other team's ablation KL beat Resolve/Maxmargin by +115 Elo and plain expectation
-by +66.
-
-**Interactions.** Design 3 keeps tree reuse (§3.2.8 caps it), the 256-root target
-and the model outside the search. It departs from the paper's gadget, so the
-paper's exploitability guarantee no longer formally applies.
-
-**Trade-offs.** We trade a worst-case guarantee for exploiting a realistic opponent.
-The prior also forces scoring every move, even when the belief is small.
-
-**Evidence.**
-- **Design 1 vs deployed:** 10.5–9.5 (+17 Elo, CI −92 to +130) while searching 21%
-  fewer nodes (689k vs 877k median).
-- **An earlier "model" match was invalid:** 12–8, but the carry sampler ignored the
-  weights, so it tested nothing. We now reject that configuration in code.
-- **Design 3 is verified in play:** a checker plays 8 moves with the real model and
-  fails unless every move after the first uses the KL gadget with one belief-mass
-  prior per root group and none unmatched.
-- **Model version in the arena:** the final v15 uses design 3 and went 35-1-22.
+Obscuro samples roots uniformly and its gadgets give every root equal reach, so belief weights never reach the solver. We tried three designs. Fresh roots with a KL gadget used the weights but dropped tree reuse, and tied the deployed bot 10.5–9.5 (+17 Elo, CI −92 to +130) while searching 21% fewer nodes. Carry-weighted sampling kept tree reuse and drew half of the top-up roots by weight, but it changed nothing on 54% of moves (belief of 256 boards or fewer) and nothing on another 33% (no top-up needed). The final design keeps tree reuse and the 256-root target, and replaces the Resolve/Maxmargin gadget with a KL gadget (λ = 0.15) whose prior for each root group is the summed model weight of its boards. Only a KL prior turns probabilities into search weight, and in another team's ablation KL beat Resolve/Maxmargin by +115 Elo. The trade-off is that the paper's worst-case guarantee no longer formally applies; we exchange it for exploiting a realistic opponent. A built-in check plays 8 moves with the real model and fails unless every move uses the KL gadget with one prior per root group. That check exists because an earlier "model" match (12–8) turned out to test nothing: the sampler ignored the weights. The final v15 uses this design and went 35-1-22 in the arena.
 
 #### 3.2.6 Belief speed: probe first, score once, prefetch on the opponent's time
 
-**Before.** Arena v7 (first model build, 52 games): 5.6% of our moves took over 10 s
-(max 19.5 s), against 0.2% for v5. The 15 games with 3+ such moves scored 20%; the
-other 37 scored 74%. Two games were lost on time with about 16 s left. Replaying one
-such game (zebrbf27) showed why. From ply 44 the belief sat at about 350k of the
-467k cap, and every opponent step overflowed:
-
-- The full step ran only to report "limit", then the subsample ran it all again.
-- The prefetch was skipped above 150k boards because it copied the belief, so none
-  of the model's queries were cached.
-- Where the prefetch did run, the opponent often replied first, because the queries
-  came in board-index order.
-
-**How it works now.**
-
-- **(A) Probe-then-subsample:** above 1/8 of the cap, measure growth on 256 parents
-  and subsample up front if the step would pass 0.9 of the cap.
-- **(B) Score once:** scored queries are cached for the whole move, and scoring
-  stops at the belief step's deadline (uniform odds for the rest).
-- **(D) Prefetch in place, heaviest first:** right after our move, a background
-  thread applies our move on the fly, without copying the belief. It groups the
-  successors exactly as the real step will and scores the 512 heaviest groups first,
-  while the opponent thinks.
-- **Filter instead of recompute:** while the opponent thinks, we also apply our own
-  move to every board. When the opponent's reply brings the view after our move, we
-  only filter. This gives the same result as the step, because the step's merge
-  doesn't depend on the view.
-
-**Why it should help.** Belief time is taken off the search budget, so every second
-saved is a second of search.
-
-**Interactions.** The prefetch needs the opponent model and the history-tree storage
-(§3.2.7). Without it, the prepared belief is a second full copy, up to about 1 GB at
-the cap.
-
-**Trade-offs.** Extra memory during the opponent's turn. If the opponent replies
-instantly, the prefetch is cut short and the remaining boards get uniform odds.
-
-**Evidence (zebrbf27 replay, same load).** On-clock belief time per slow turn:
-
-| Ply | Before | After A + B + D |
-|---:|---:|---:|
-| 44 | 3.79 s | 1.07 s |
-| 46 | 4.37 s | 1.79 s |
-| 52 | 5.42 s | 2.39 s |
-
-Over the whole game: 53.2 s → 25.6 s, then 20.9 s with the in-place prefetch. The
-prefetch's top 512 covered 91% of the next step's queries on the v5 loss replays.
-In a 50-ply game every model step was fully cached, and the search budget went from
-about 4.2 s back to about 4.9 s. Filtering instead of recomputing took 13–14 of 36
-own steps off the clock in the replay.
+The first model build (arena v7, 52 games) spent over 10 s on 5.6% of its moves, against 0.2% for v5; games with three or more such moves scored 20%, and two were lost on time. Replaying one game showed three causes near the belief cap: each overflowing step ran in full only to be rerun on a subsample, the prefetch was skipped above 150k boards because it copied the belief, and its queries were in index order, so the opponent often replied first. We now probe growth and subsample up front, cache every scored query for the whole move, and run the prefetch in place, scoring the 512 heaviest boards first while the opponent thinks. While waiting we also apply our own move to every board, so when the reply arrives we only filter, which gives the same result as recomputing. Every second of belief work on our clock is a second taken from search. The prefetch relies on the opponent model and on the history tree (§3.2.7), since otherwise a prepared belief is a second copy of up to 1 GB; if the opponent replies instantly, the remaining boards get uniform odds. In the replay, on-clock belief time per slow turn fell from 3.8–5.4 s to 1.1–2.4 s, and over the whole game from 53.2 s to 20.9 s. The prefetch covered 91% of the next step's queries, which brought the search budget from about 4.2 s back to 4.9 s.
 
 #### 3.2.7 History-tree belief storage
 
-**Before.** Each board carried its full move history from the start, copied, and
-repetition positions lived in an append-only global table of FEN text. That table
-reached 3.7M entries by ply 75. Memory grew to about 2.1 GB even when the belief
-shrank to 2,404 boards (ply 61), because nothing was freed.
-
-**How it works now.** A board is a pointer into a shared tree of histories plus a
-weight. Boards that share a past share the nodes. Over 344,939 boards at ply 43
-there were only 20,880 distinct one-move-back parents and 522 eight-moves-back
-ancestors, so sharing is very effective.
-
-**Why it should help.** Less memory leaves more room for the search tree under the
-4 GiB limit. It also makes a second, prepared copy of the belief cheap, which filter
-instead of recompute needs.
-
-**Interactions.** Every belief operation (step, filter, subsample, repair, opponent
-queries) had to be rewritten on the tree. Differential tests check the tree against
-the old storage.
-
-**Trade-offs.** A large Rust rewrite one day before the deadline. Pointer chasing
-replaces flat copies.
-
-**Evidence.**
-
-| Ply | Boards | Memory before | Memory after | Step before | Step after |
-|---:|---:|---:|---:|---:|---:|
-| 43 | ~347k | 575 MB | 298 MB | 0.39 s | 0.15 s |
-| 49 | ~368k | 1,188 MB | 522 MB | 0.47 s | 0.22 s |
-| 69 | ~361k | 1,974 MB | 524 MB | 0.50 s | 0.22 s |
-| 75 | ~75k | 2,093 MB | 524 MB | 0.55 s | 0.34 s |
-
-In full games, with beliefs over 100k boards, on-clock belief time per move (median /
-max) was:
-
-- **History tree:** 0.21 s / 1.5 s.
-- **Previous upload (v7):** 1.07 s / 3.0 s.
-- **Previous model version:** 1.90 s / 7.4 s.
-
-Search tree size stayed about the same (median 1.05M nodes vs 0.98M).
+Each board used to carry its full move history, and repetition positions lived in a global table of position text that grew to 3.7M entries and about 2.1 GB by ply 75, without shrinking even when the belief fell to 2,404 boards. Now a board is a pointer into a shared tree of histories plus a weight. Sharing is very effective: 344,939 boards at ply 43 had only 20,880 distinct parents one move back and 522 ancestors eight moves back. Less memory leaves room for the search tree, and a prepared copy of the belief becomes cheap, which filtering instead of recomputing needs. Every belief operation had to be rewritten on the tree, with differential tests against the old storage; the risk was a large Rust rewrite one day before the deadline. Belief memory at ply 69 fell from 1,974 MB to 524 MB and a step from 0.50 s to 0.22 s. In full games with beliefs over 100k boards, median on-clock belief time per move was 0.21 s, against 1.07 s for the previous upload and 1.90 s for the previous model version, while the search tree stayed at about one million nodes.
 
 #### 3.2.8 Time management and the carry cap
 
-**Before.** Misty ran fixed iteration budgets with no game clock. The paper reports
-a flat 5 s per move.
-
-**How it works now.**
-
-- **Per-move search budget:** min(cap, clock/20 + 0.8 × increment), minus belief time
-  and a learned overrun.
-- **Hard ceiling:** remaining time minus half of a 15 s emergency reserve. Below the
-  reserve, moves are instant fallbacks.
-- **Carry cap:** at most 5,000 retained histories are carried into the next turn,
-  keeping whole root groups with the largest opponent reach.
-- **Search cap:** 5 s, then 7 s, then 5.5 s.
-
-**Why it should help.** The arena is 180+2 on slower, sandboxed hardware. Losing on
-time throws away a won game, but leaving a minute unused wastes search.
-
-**Interactions.** Every other component's time is taken out of this budget: belief,
-model scoring, carryover setup.
-
-**Trade-offs.** The carry cap discards some reusable work. The search cap leaves
-clock unused in easy games.
-
-**Evidence.**
-- **Carry cap:** turn setup costs about 150 µs per retained history. 58k–169k
-  retained histories had made 10–24 s moves. A separate linear scan (25 s at 368k
-  boards in a shuffling endgame) was fixed with a binary search.
-- **Search cap:** games at 5 s ended with a median 67 s unused, but 7 s vs 5 s was
-  only 11/20 (inconclusive). Arena moves ran slower than local ones (10–18 s moves at
-  small beliefs), so we settled on 5.5 s.
-- **Final v15 in the arena:** 58 games, 0 time losses.
-- **Adaptive time plan:** spends more on captures and king attacks, less in the
-  opening. Built, but 11/20 vs fixed (+35, CI −89 to +170), so it is off.
+Misty used fixed iteration budgets and the paper a flat 5 s per move, but the arena is 180+2 on slower, sandboxed hardware. Our budget is the smaller of a search cap and clock/20 + 0.8 × increment, minus belief time and a learned overrun, under a hard ceiling that protects a 15 s emergency reserve. Losing on time throws away won games, while unused clock is wasted search, and every other component's time comes out of this budget. Turn setup costs about 150 µs per history carried over, and carrying 58k–169k histories had produced 10–24 s moves, so we carry at most 5,000, keeping whole root groups with the largest opponent reach; this discards some reusable work. Games at 5 s ended with a median 67 s unused, but 7 s vs 5 s scored only 11/20, and arena moves ran slower than local ones, so we settled on 5.5 s. An adaptive plan that spends more time on captures and king threats scored 11/20 against the fixed plan and stays off. The final v15 lost no games on time in 58 arena games.
 
 #### 3.2.9 What we deliberately did not adopt
 
-- **A post-hoc "don't hang the piece" veto.** It was tempting after the loss
-  analysis, but it is the same kind of hand-written override that produced Misty's
-  king-losing prune. The paper also forbids changing the move after purification.
-- **A watchdog process to kill slow turns.** It treats the symptom. We fixed the
-  slow turns at the root instead (§3.2.6–3.2.8).
-- **Deeper leaf evaluation.** The paper uses depth 1, and depth 2–4 did not fix the
-  fog captures (19–24 of 38 vs 23).
+We rejected a post-hoc "don't hang the piece" veto, because it is the kind of hand-written override that produced Misty's king-losing prune and the paper forbids changing the move after purification. We rejected a watchdog that kills slow turns because it treats the symptom; we fixed the slow turns at their cause instead. We kept depth-1 leaves as the paper does, since depth 2–4 did not reduce the fog-capture losses (19–24 of 38 vs 23).
 
 ### 3.3 Training, data and compute
 

@@ -264,92 +264,17 @@ Misty used fixed iteration budgets and the paper a flat 5 s per move, but the ar
 
 We rejected a post-hoc "don't hang the piece" veto, because it is the kind of hand-written override that produced Misty's king-losing prune and the paper forbids changing the move after purification. We rejected a watchdog that kills slow turns because it treats the symptom; we fixed the slow turns at their cause instead. We kept depth-1 leaves as the paper does, since depth 2–4 did not reduce the fog-capture losses (19–24 of 38 vs 23).
 
-### 3.3 Training, data, and compute
-
-The final bot plays with no learned policy. Its only trained component is the
-opponent model, which weights the belief. All training data came from the
-course arena's public replay API; none came from self-play. Development ran on
-two Apple Silicon Macs (a 10-core MacBook and a 24 GB Mac mini), plus a gVisor
-Docker container with 2 CPUs and 4 GB that mimics the arena. Local evaluation
-matches were played one game at a time at 180+2, about 3.5 hours per 20 games.
-In competition the bot has 2 CPUs, about 4 GiB and the 180+2 clock. Per move it
-searches for at most 5.5 s, which is about 1M tree nodes and 25–30k Stockfish
-leaf evaluations. Its belief holds at most 466,844 boards, and peak memory is
-about 2.6 GB per game.
+### 3.3 Training, data and compute
 
 #### 3.3.1 End-to-end learned policies (abandoned)
 
-Our first approach learned the policy directly. The supervised corpus was
-61,445 arena replays (September 19 to October 25), filtered to teams rated
-1800 or more. That gave 61,391 usable games and 5.95M move labels from 15 teams
-and 138 team versions, split 55,250 / 6,141 games for training and validation.
-Two teams contributed 46% of appearances, which later mattered. We swept
-feedforward against recurrent CNNs, optimisers, learning-rate schedules,
-normalisation and residual depth. The full-data runs, on the MIT ORCD cluster,
-ranged from an 851k-parameter residual network to a 2.15M-parameter plain CNN.
-Held-out top-1 accuracy rose from 31.15% to 34.88% with a 1,819-plane history
-encoding, and to 36.45% with a wide joint move-and-outcome model.
-
-We then trained these networks with PPO on an NVIDIA L40S, with 16-core CPU
-jobs generating games. The PPO actors scored 69–79% against their supervised
-starting points, but the critic never learned useful values: its outcome
-predictions correlated 0.90 with the previous batch of games and 0.14 with the
-current one. The longest run (wide network, Adam, 5,400 updates over about
-86,400 games) raised its score against the frozen incumbent from 53.5% to
-78.5%. Against a broader population, however, it scored only 50.79%, and 57% of
-its late wins as Black were the same 7-ply trap. PSRO did not fix this: 10
-rounds of 500 updates, a 23-policy population, 80,000 training games and
-26,430 payoff and selection games produced no new champion (56.84% against
-59.55% for an older wide policy on a common 19-opponent set).
-
-We stopped when our best learned policies met a search bot. Against Misty they
-lost 1–22–1 and 0–22–2. In 39 of 45 losses a surviving move existed, but the
-policy could not see the hidden attacker. Our diagnosis had four parts. The
-training and evaluation opponents rewarded narrow specialisation. The critic
-chased noise. The network modelled hidden state only implicitly. And the
-reward (win, loss, small draw bonus) did not match the leaderboard score.
-Learned corrections to Misty's search were no more successful. We tried learned
-world weights, leaf blends, root tie-breaks, a reranker and an online PPO
-controller (stopped at update 354 of 1000, after 22,656 games). None survived a
-confirmation match, so all later work kept search with frozen Stockfish leaves.
-[verify: total cluster GPU/CPU hours]
+Our first approach, from late October to early November, was to learn a policy end to end. We scraped 61,445 replays from the course arena (September 19 to October 25) and kept games from teams with a current rating of at least 1800. That gave 61,391 usable games and 5.95M move labels from 15 teams and 138 team versions, with two teams contributing 46% of appearances. We split by game into 55,250 training and 6,141 validation games. On these we trained supervised policies of increasing size: plain CNNs, residual networks, a "boosted" CNN with move-history features, and a wide variant with a joint outcome head. These ran for up to 50 epochs on the MIT ORCD cluster. History and width both helped held-out imitation: top-1 accuracy rose from 31.2% (residual) to 34.9% (boosted with history) and 36.5% (wide). However, validation loss spiked at several epochs, and the supervised start scored only 46.6% against a common panel of 19 of our own policies. We then fine-tuned with PPO, first against fixed frozen opponents and later inside a PSRO population (5,000 updates, about 80,000 training games and 106,000 evaluation games, on NVIDIA L40S GPUs and 16-core CPU jobs). PPO improved every actor against its training opponents, but the gains did not transfer. The fixed-opponent run rose from 53.5% to 78.5% against its incumbent yet scored 50.8% on the common panel, a sign of narrow exploitation. PSRO reached 56.8%, below the earlier wide Adam checkpoint "best320" at 59.6%. The critic was the clearest diagnostic problem: its predictions correlated 0.14 with the current rollout's returns but 0.90 with the previous rollout's, so it was chasing small-batch outcomes. When we tested Misty's belief-based search against our best learned policy, it won 93.75% of 24 games, and a hybrid with best320 as a fallback won 97.9% and 95.8% against best320 and the PSRO policy. We abandoned end-to-end learning for search at that point. A learned move reranker on top of Misty, learned king-risk heads and an online RL controller gave no measurable gain. None of this data or these models are in the final bot.
 
 #### 3.3.2 The opponent model
 
-The opponent model was the one learned component worth keeping, because it
-does a narrower job: predicting moves, not choosing them. Its data are 210,850
-arena games in which at least one side was rated 1700 or more, taken from the
-leaderboard snapshot of December 8. From these we kept only moves by players
-rated 1700 or more: about 13.7M decisions, split 98/1/1 by game (128,559 test
-decisions). We re-simulated every replay through the course referee to rebuild
-each mover's own observations, and none was rejected. Following our standing
-rule, the processed arrays are cached so that later runs load them directly.
+The opponent model (§3.2.4) is the only learned component in the final bot. Its data is a fresh scrape of 210,850 arena games in which at least one side was rated 1700 or higher. We kept only decisions made by players rated 1700+, giving about 13.7M decisions, split by game 98/1/1 (about 137k validation and test decisions each). Every replay was re-verified against the course referee, bad replays were skipped, and the encoded decisions were cached as compressed numpy files, so later runs skip re-parsing. Each training example is the mover's own last 8 views and moves, with the label being the move actually played. We trained with Muon on the 2-D weight matrices and AdamW on the rest, with learning rates of 0.01 and 1.5e-4 picked from three 10-minute trial runs, batch size 256, bf16 precision (fp16 overflowed to NaN about an hour into the first full run), a cosine schedule and two passes over the data. The first full run (big_v1) took 9.1 h on a 24 GB Mac mini at about 765 examples per second. It reached a test log-loss of 1.915 nats per move against 3.351 for a uniform choice among legal moves, with 42.7% top-1 and 77.6% top-5 accuracy. A continuation (big_v2) reached 1.794 validation loss. A 9-hour fine-tune at half the learning rate (big_v3, the shipped model) reached 1.75 validation and 1.76 test loss, with 46% top-1 and 81% top-5 accuracy. Returns were diminishing: v1 to v2 gained 0.116 nats and v2 to v3 only 0.044. The train/validation gap also grew from about 0.03 to 0.06, because each game had by then been seen about six times. The next lever would be more data rather than more passes. The fitted softmax temperature is 1.006, so the model is well calibrated. For the arena we export it to ONNX with int8 weights (24 MB, test loss +0.004 over fp32). In play, big_v3 did not measurably beat big_v2 (17.5/40), so better offline loss had stopped translating into wins.
 
-The 19.7M-parameter transformer (§3.2.4) trains with Muon on its 2-D weight
-matrices and AdamW on the rest. We used a cosine schedule, batch 256, two
-passes over the data per run, and bf16 on the Mac mini's GPU. fp16 overflowed
-to NaN, which we traced to the move head and fixed by scaling its query. We
-chose the learning rates from three 10-minute sweeps on the MacBook, then
-trained in three warm-restarted runs of about 9 hours each, halving the
-learning rate each time. Test log-loss went from 1.915 nats (top-1 42.7%) to
-1.800 (45.3%) and finally 1.762 (46.1%, top-5 81.6%), against 3.351 for a
-uniform choice over legal moves. Training loss for the last run was 1.69,
-slightly below validation, which suggests memorisation was beginning and more
-data, not more passes, is the next lever. On 83 games played after the data
-snapshot, the final model scored 1.741 nats, so it had not drifted.
-
-For deployment we export the model to ONNX and quantise it to int8 (24 MB). This
-costs 0.004 nats and keeps 94.9% top-move agreement with the full-precision
-model. It runs on CPU in batches of 32 at about 1 s per 256 boards, mostly
-during the opponent's turn. Total training compute was about 27 hours on one
-Mac mini, small next to the end-to-end phase.
-
-| Run | Init | LR (Muon / AdamW) | Wall time | Test NLL | Top-1 | Top-5 |
-|---|---|---|---:|---:|---:|---:|
-| big_v1 | scratch | 0.01 / 1.5e-4 | 9.1 h | 1.915 | 42.7% | 77.6% |
-| big_v2 | big_v1 | 0.005 / 7.5e-5 | 9.0 h | 1.800 | 45.3% | 80.7% |
-| big_v3 | big_v2 | 0.0025 / 3.75e-5 | 8.9 h | 1.762 | 46.1% | 81.6% |
-
+All development matches ran on an Apple M4 MacBook and the Mac mini, with a 2-CPU, 4 GB gVisor container to mimic the arena; a 20-game 180+2 match takes about 3.5 hours. At competition time the bot has 2 CPUs and 4 GiB. Each move uses at most 5.5 s of search plus belief time, building about one million tree nodes and 25–30k Stockfish evaluations. Model scoring costs about 1 s per 256 boards, mostly on the opponent's time, and peak memory is about 2.6 GB.
 
 ## 4. Development and competition submissions
 

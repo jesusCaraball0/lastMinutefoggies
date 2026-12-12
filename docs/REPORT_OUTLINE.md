@@ -134,11 +134,31 @@ specifies.
 | Resolve gadget (C.3) | **Approximate**: a per-sampled-world follow/exit helper; only the root-probability formula matched the paper | The full gadget over opponent infosets, checked against the exact tiny-game solver |
 | Maxmargin gadget and the continuous switch (C.1, Fig. 10) | **Mismatch**: greedy worst-world weight and an optional hard switch | Explicit Maxmargin game sharing one continuation tree with Resolve, and the paper's continuous blend. The final bot replaces both with the KL gadget (from another team's results) |
 | Solver: predictive CFR+ over the subgame (C.7) | **Had a native PCFR+ core**, but each root visit updated a shared infoset immediately, so the result depended on root order | Full counterfactual passes: freeze, sum over all histories of an infoset, update once. Opponent and chance reach only. Full-width reference with Nash gap. Zero-reach partial pruning (C.6) |
-| Growing tree while solving: GT-CFR (C.4) | **Had expansion**, but capped at 2,000 expansions per move and single-threaded. A documented expansion-starvation defect | Uncapped growth to 1.5M nodes; starvation tests; 1 solver + 2 expander threads, solver releasing the GIL (paper Section 3.4). The search tree was rewritten in Rust |
+| Growing tree while solving: one-sided GT-CFR (Section 3.3, C.4). **Our final bot uses it** | **Had a GT-CFR-style loop**, but capped at 2,000 expansions per move, single-threaded, with a documented expansion-starvation defect | Full one-sided GT-CFR as in the paper: PUCT-style expansion alternating the exploring side, new infosets initialised at the best evaluated child, uncapped growth to 1.5M nodes, starvation tests, 1 solver + 2 expander threads with the solver releasing the GIL (paper Section 3.4). The tree was rewritten in Rust |
 | Leaf values: Stockfish 14 depth-1 MultiPV, tanh(cp/600) (C.5) | **Partial**: Stockfish leaves, with scale 500, not pinned to SF14 or its network | SF14 with a pinned network, one parent call, scale 600. FoW-only moves handled explicitly. Later in-process and patched for the sandbox. Fixed a native bug where leaf values were always 0 (swapped arguments) |
 | Last-iterate strategy and purification at commit (C.7–C.8) | **Partial / mismatch**: renormalised removed mass instead of giving it to the top action; ignored stable actions beyond the 2nd rank; mixing off by default | Paper rule: top action plus up to two stable actions, removed mass to the top, seeded sample. Native commit (30 s → 0.03 s) |
 | Move sent = move the solver chose | **No**: Misty's own guards (material commit guard, catastrophe pruning) could override it. One guard caused certain king losses in 11 reproduced positions | The bot sends the solver's move; no veto, opening book or fallback |
 | Paper's compute scale: 5 s, ~1.07M nodes per move | Misty ran a 0.5 s solver with 32 roots | 1,369 → ~1.0–1.5M nodes per 5 s move (Mac); 834k in the 2-CPU gVisor sandbox |
+
+**Parity status, stated precisely (use this wording):** every main technique of
+the paper is implemented and connected in the final bot (KLUSS subgames,
+carry-over, gifts, one-sided GT-CFR with PCFR+, 1 solver + 2 expanders,
+SF14/tanh(cp/600) leaves, purification). Each was checked against an exact
+reference on tiny games, and the paper's search scale was reached. **Full paper
+parity is not certified** (`docs/OBSCURO_RUNBOOK.md`, "What is not yet
+certified"), and the shipped bot deliberately departs from the paper in four
+places:
+1. The belief is capped at 466,844 boards and subsampled by weight; the paper
+   keeps it exact.
+2. Root sampling is model-weighted (fresh / carry-weighted) instead of uniform.
+3. The KL root gadget replaces Resolve/Maxmargin.
+4. Carry-over is capped at 5,000 histories for time.
+
+Other documented gaps:
+- FoW-only moves Stockfish cannot score are handled by an explicit rule.
+- Paper ambiguities (first turn, initialisation) are resolved by documented
+  choices.
+- No large strength comparison against the published Obscuro numbers exists.
 
 **Not from Obscuro at all, kept from Misty's own design and then removed or
 bypassed:** the material commit guard, adaptive catastrophe pruning, a

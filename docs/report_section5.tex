@@ -1,0 +1,107 @@
+% Section 5 draft. Needs \usepackage{booktabs}. Numbers from docs/FINAL_REPORT_OUTLINE.md.
+\section{Evaluation and Results}
+
+\subsection{Evaluation Protocol}
+
+All local games use the course referee (\texttt{referee.py}) with the competition clock of 180\,s plus 2\,s per move and the 1{,}000-ply limit. Each bot runs as a separate process and receives only its own observations. Matches are run by our match tool in colour-paired form: every seed is played twice with the colours swapped, which cancels the first-move advantage. Games are played one at a time so the two bots do not compete for CPU. Each comparison has a fixed seed, its own output directory and a new seed for any follow-up. We report the score of the first bot, a 95\% interval from a bootstrap over colour pairs, the Elo difference implied by the score, and every search failure or fallback. Shorter time controls were used only as smoke tests and are not reported as results.
+
+\textbf{Opponents and baselines.} Locally, each candidate plays the previous build or the version on the arena at the time. We also compare against two fixed baselines: the unmodified Misty engine (upstream commit \texttt{5ba2c31}, profile v1.6), which is the starting point of our work, and the public JavaScript reimplementation of Obscuro. The original Obscuro binary is not available, so a direct match against it was infeasible. Instead, we compare against the paper's reported search scale (about 1.07M nodes per move) and check each algorithmic component against an exact solver on small games (Section~3.2.1).
+
+\textbf{Compute.} Local matches ran on two Apple Silicon Macs. macOS cannot pin processes to CPUs, so the two bots shared the machine rather than having two dedicated cores each. Search throughput was measured separately in a gVisor container limited to 2 CPUs and 4\,GB, which mimics the arena sandbox. The arena is slower than our Macs: moves that take about 5\,s locally can take 10--18\,s there.
+
+\textbf{Offline versus competition evaluation.} The arena gives official results against a changing population of other teams, with Elo updated after each game. Local matches compare two of our own versions under identical conditions. Neither predicts the other exactly, and we treat the arena as the final measure.
+
+\textbf{Separating tuning from evaluation.} The opponent model was tuned on a validation split and reported on a test split, both separated by game. We also evaluated it on 83 games played after the training data was collected, which were never used for any decision. For bot versions, every comparison used a fresh seed and output directory, and no result was re-run until it looked better. For losses, we used two offline tools. The first classifies each lost game by material swing, whether the attacker was visible, and how the king fell. The second rebuilds our belief at the losing decision and re-runs the search on it.
+
+\subsection{Competition Performance}
+
+Table~\ref{tab:arena} lists every arena version. The final submission (arena v9) played 58 rated games: 35 wins, 1 draw and 22 losses, a 61.2\% score. Every game ended by king capture, with no time losses; the lowest clock remaining at the end of a game was 11.6\,s. Over all versions, the team played 726 rated games (380 wins, 14 draws, 332 losses) and finished at a rating of 1729.7, rank 27 of 65 at our snapshot. The leading teams were rated 2093--2157. The final version improved on the longest-running earlier version (v5, 51.2\% over 374 games) and on the first version with the opponent model (v7, 59.2\% over 92 games). These comparisons span different periods and opponent mixes, so they are not controlled. All numbers in this subsection are official arena results; everything in Section~5.3 is measured locally. No learned-policy bot from our earlier work was ever uploaded, so that work was evaluated only locally.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{llrr}
+\toprule
+Arena version & Main change & Record (W--L--D) & Score \\
+\midrule
+v1 & First packaged Obscuro reimplementation & 5--5--0 & 50.0\% \\
+v2 & Bounded belief time, telemetry & 7--5--0 & 58.3\% \\
+v3 & Smaller tree nodes, larger node cap, belief recovery & 58--47--3 & 55.1\% \\
+v5 & In-process Stockfish, faster clock (834k nodes in sandbox) & 187--178--9 & 51.2\% \\
+v6 & Stockfish loader fix & 30--34--0 & 46.9\% \\
+v7 & Opponent model, weighted roots, KL gadget & 54--37--1 & 59.2\% \\
+v8 & Belief tree, prefetch, carry cap (before a lookup fix) & 4--4--0 & 50.0\% \\
+v9 (final) & Lookup fix, 5.5\,s cap, final opponent model & 35--22--1 & 61.2\% \\
+\midrule
+All & & 380--332--14 & 53.3\% \\
+\bottomrule
+\end{tabular}
+\caption{Official arena results by version. Rating at snapshot 1729.7, rank 27 of 65.}
+\label{tab:arena}
+\end{table}
+
+\subsection{Ablations and Component Analysis}
+
+Table~\ref{tab:ablations} lists the local matches. Two caveats apply throughout. A 20-game match resolves only about $\pm150$ Elo, so most single matches are suggestive rather than conclusive. And several builds changed more than one thing at once.
+
+\textbf{Against the original baseline.} The final bot beat unmodified Misty 18.5/20 (92.5\%, 95\% interval [82\%, 100\%], at least +264 Elo), with no failures. This measures the whole bot, which also thinks much longer per move (up to 5.5\,s against Misty's 0.5\,s solver), so it cannot be attributed to any single component. The cleanest single-component result is the corrected solver pass inside otherwise unchanged Misty: 0.552 [0.498, 0.605] over 300 games. Misty itself beat the public JavaScript Obscuro 15--1.
+
+\textbf{Throughput.} The systems work was evaluated mainly by search size, from 1{,}369 to about 834k nodes per move in the 2-CPU sandbox. In matches it helped only when it changed throughput. Inside the sandbox, the in-process Stockfish build beat the previous one 9.5--3.5 over 13 games (about 766k against 350k nodes per move). On an unloaded Mac, where both run at full speed, the same pair was even, 9--11.
+
+\textbf{Opponent model.} Its effect in games is not established. The first match, 12--8, turned out to be invalid: that configuration never read the model's weights. Fresh roots with the KL gadget and the model drew the previous bot 10.5--9.5 ($\approx+17$ Elo, [$-92$, $+130$]) while searching 21\% fewer nodes. The final model against the previous one scored 17.5/40 ($-44$ Elo, [$-161$, $+64$]). Below the game level the evidence is clearer:
+\begin{itemize}
+\item On replayed games, the true board was among the searched boards 87\% of the time, against 36\% with uniform sampling.
+\item On 38 replayed losses that captured into a hidden defender, the model-weighted bot repeated the capture 12 times, against 23 without the model. Ten seconds of thinking without the model gave 24/38, so the problem is the belief, not search depth.
+\end{itemize}
+
+\textbf{Belief and time.} The history-tree belief build beat the arena version of the time 14--6 (+147 Elo, [$-12$, $+416$]). The build adding the carry cap and lookup fix beat the same version 13.5/20 (+127 Elo, [49.5\%, 85.5\%]) and cut the longest move from 25.4\,s to 7.1\,s. That build also raised the search cap to 7\,s, so the gain cannot be split between its changes. A 7\,s against 5\,s cap (11/20) and an adaptive time plan (11/20, [$-89$, $+170$] Elo) were inconclusive. We therefore make no claim that either helped.
+
+\textbf{Confounders.} Our local opponents are earlier versions of our own bot, not the arena population. Machine load varied between runs, and one early match ran under heavy load. The arena population and ratings drift over time.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lrrl}
+\toprule
+Comparison (A vs B) & Games & Score of A & 95\% interval \\
+\midrule
+Final bot vs unmodified Misty & 20 & 92.5\% & [82, 100]\% \\
+Misty + corrected solver pass vs Misty & 300 & 55.2\% & [49.8, 60.5]\% \\
+Misty vs public JS Obscuro & 16 & 93.8\% & -- \\
+In-process Stockfish vs previous (sandbox) & 13 & 73.1\% & -- \\
+Same pair, unloaded Mac & 20 & 45.0\% & -- \\
+Fresh roots + KL + model vs previous & 20 & 52.5\% & [$-92$, $+130$] Elo \\
+History-tree belief vs arena v5 & 20 & 70.0\% & [$-12$, $+416$] Elo \\
+Carry cap + lookup fix + 7\,s cap vs arena v5 & 20 & 67.5\% & [49.5, 85.5]\% \\
+7\,s vs 5\,s search cap & 20 & 55.0\% & $\approx\pm125$ Elo \\
+Adaptive vs fixed time plan & 20 & 55.0\% & [$-89$, $+170$] Elo \\
+Final vs previous opponent model & 40 & 43.8\% & [$-161$, $+64$] Elo \\
+\bottomrule
+\end{tabular}
+\caption{Local matches at 180+2, colour-paired, one game at a time.}
+\label{tab:ablations}
+\end{table}
+
+\subsection{Qualitative Analysis and Failure Cases}
+
+\textbf{Where the final bot loses.} We classified all 22 losses of the final version:
+\begin{itemize}
+\item 18 lost a piece to an attacker we could not see (7 queens, 5 rooks, 4 minor pieces, 2 unseen promotions). In 16 of these we had just moved the piece to that square.
+\item 2 lost the king to an unseen attacker.
+\item 1 lost slowly on material.
+\item 1 left a hole by the king in an 18-ply game.
+\end{itemize}
+The median losing swing came at ply 66 with 58\,s left on the clock, so time was not the cause.
+
+\textbf{A representative loss.} We rebuilt the belief at the eight largest swings. The move played was 540--5{,}430 centipawns worse than Stockfish's best on the true board. The share of belief boards on which the opponent could recapture ranged from 2.9\% to 94\%. In game \texttt{ho0txe0y}, 94\% of our belief boards allowed a pawn recapture, yet the bot played Qa3--b3. The search had valued that move at $+0.40$, averaged over its sampled boards, against $-0.86$ on the true board. Re-searching four of these positions offline at 5.5\,s chose a safe move every time. Our bot always plays the top action, so these blunders come from search instability under the arena's lower compute, not from random sampling of a mixed strategy. In other cases the recapture was possible on only a few belief boards: the bot was surprised by a defender it considered unlikely, which is the opponent-model problem described in Section~5.3.
+
+\textbf{Strengths.} The bot beat the 1894-rated team 2jesters1king and swept several mid-ranked teams. It made no time losses, forfeits or crashes in 58 games on the slow sandbox. [Add one annotated win and one annotated loss with board diagrams.]
+
+\textbf{Failures we fixed along the way.}
+\begin{itemize}
+\item Beliefs that emptied out and forfeited the game (3 of 300 Misty games, and 2 of 4 early games against Misty), fixed by sampling at the cap and repair.
+\item 10--25\,s moves from carrying the old tree into a new turn (6 of 854 moves), fixed by the carry cap.
+\item A 25\,s move from a linear lookup in a shuffling endgame, which dropped the clock from 29\,s to 6\,s.
+\item Belief memory growing to 2.1\,GB, fixed by the history tree.
+\end{itemize}
+Before the opponent model, the same hidden-defender pattern accounted for 82 of 171 losses of arena v5, which is what motivated the model.

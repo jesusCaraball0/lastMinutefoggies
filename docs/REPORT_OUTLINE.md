@@ -64,7 +64,7 @@ Main sources: `docs/EXPERIMENT_HISTORY.md` (supervised), `docs/RL_EXPERIMENT_HIS
   1. An extensive negative and diagnostic record for end-to-end learning
      (supervised + PPO + PSRO). See §3.3, §6.
   2. A paper-faithful Obscuro reimplementation with independent reference oracles
-     (P0–P7, 150+ reference tests). See §2, §3.1.
+     (an 8-step audit-and-fix process with 150+ tests, spelled out at the end of §2). See §2, §3.1.
   3. Systems engineering: about 600× more search per move, made to work inside the
      arena's gVisor sandbox. See §3.2.
   4. A learned opponent model fused into the belief and the root gadget. See §3.2.
@@ -102,7 +102,7 @@ Main sources: `docs/EXPERIMENT_HISTORY.md` (supervised), `docs/RL_EXPERIMENT_HIS
   - Retained from Misty: the Rust belief/tree skeleton, the protocol adapter, the
     native PCFR+ solver core.
   - Built by us:
-    - the P1–P6 reference oracles and the native corrections (C.2 gift scale, C.1
+    - the exact reference implementations (tiny-game solver, subgame construction, carry-over, gadgets, commit) and the native corrections (C.2 gift scale, C.1
       coverage, first-turn search, purification mass transfer);
     - the native incremental tree and carryover in Rust;
     - in-process Stockfish;
@@ -113,6 +113,175 @@ Main sources: `docs/EXPERIMENT_HISTORY.md` (supervised), `docs/RL_EXPERIMENT_HIS
     - the history-tree belief.
   - Paper ambiguities and our resolutions: `docs/obscuro_paper_decisions.md` (C.5
     leaves, C.1/Fig. 10 regime, C.8 sampling, first search).
+
+### Obscuro parity work, spelled out (use this wording in the report, not the internal labels)
+
+The repo uses short internal labels: P0–P7 were Jesus's stages, K1–K4 were
+Akshat's work packages, M0–M5 were joint milestones, and F01–F16 were test
+fixtures. **The report should describe each piece by what it does**; the
+labels are given in brackets only so the source docs can be found.
+
+**Background terms (define once in §2):**
+- **Belief / histories:** every sequence of hidden opponent moves consistent
+  with what we have seen. A history ends in a board; several histories can
+  reach the same board.
+- **Information set (infoset):** a set of histories one player cannot tell
+  apart. A strategy must pick the same move at every history in an infoset.
+- **Counterfactual value (CFV):** the expected payoff of an infoset,
+  weighted by how likely the *other* players' and chance's moves made reaching
+  it. CFR-family solvers (here PCFR+, "predictive CFR+") update strategies
+  from these values.
+- **KLUSS (knowledge-limited unfrozen subgame solving):** the paper's rule
+  for which part of the game the search re-solves each turn. It keeps the
+  histories within k steps of "what the opponent might know" unfrozen and
+  freezes the rest at the previous strategy.
+- **Blueprint:** the strategy the search computed on the previous turn,
+  frozen and used as the starting point and fallback this turn.
+- **Root gadget:** a small artificial game placed at the top of the re-solved
+  subgame that lets the opponent "choose" which root state they are in.
+  It keeps the new strategy from being exploitable relative to the
+  blueprint. The paper uses two: **Resolve** (the opponent may exit at the
+  blueprint value) and **Maxmargin** (maximise the worst-case improvement
+  over the blueprint), with a continuous switch between them.
+- **Reach "gifts":** extra value credited to opponent roots for mistakes the
+  opponent made earlier on the path. They make the gadget less conservative.
+- **GT-CFR growth:** the search tree grows while it is being solved: expander
+  threads add children where the current strategy wants to explore and
+  evaluate them with Stockfish, while a solver thread runs CFR on the tree so
+  far.
+- **Purification and commit:** at the end, the mixed strategy at our root is
+  turned into one move. Keep the top action, plus at most two other actions
+  that stayed in the strategy's support throughout the second half of the
+  search, and sample among them.
+- **Paper appendix pointers used in the docs:**
+  - C.1: carry-over of the previous tree and root sampling (keep 256 roots).
+  - C.2–C.3: gifts and gadgets.
+  - C.4: GT-CFR expansion.
+  - C.5: leaf evaluation, Stockfish 14 depth-1 MultiPV with tanh(cp/600).
+  - C.6: partial pruning.
+  - C.7–C.8: last-iterate strategy and purification at commit.
+
+**What the parity project was:** Misty is a public engine "inspired by"
+Obscuro. Before building on it we checked, component by component, whether it
+actually computes what the paper specifies. Where it didn't, we wrote an
+independent slow-but-exact reference version, tested it on tiny games with
+known answers, then fixed the fast native code to match.
+
+**Step 0: audit of Misty against the paper** (Dec 3) [P0]
+- Built Misty from source, pinned every version (engine commit, Stockfish
+  binary and network, settings), and ran its own test suite.
+  - Result: 642 passed, 2 failed.
+  - We kept the 2 failures as evidence instead of regenerating the expected
+    outputs.
+- Wrote a paper-to-code table: for each mechanism in the paper, the Misty code
+  that implements it and whether it matches.
+- 18 concrete gaps found. Examples to quote:
+  - Misty's v1.6 profile **turns off carry-over** of the previous tree entirely.
+  - The KLUSS "keep" mask only limited which nodes could be *expanded*. Nodes
+    outside the subgame still received solver updates.
+  - The "knowledge" search that defines KLUSS mixed tree edges with infoset
+    edges and used an off-by-one depth bound (≤ k+1 instead of < k).
+  - Restarting the solver reused regrets from a *different* subgame.
+  - Reach gifts were absent.
+  - Resolve was a per-world helper, not the paper's gadget.
+  - Maxmargin used a greedy worst-world weight and a hard switch instead of the
+    paper's continuous blend.
+  - Purification renormalised removed probability instead of moving it to the
+    top action.
+  - A late safety "guard" could override the solver's chosen move.
+
+**Step 1: an independent exact solver for tiny games** [P1]
+- A from-scratch game-theory oracle using exact fractions: minimax values,
+  best responses and Nash gap on hand-built toy games.
+- It never calls the production code, so it can catch errors in it.
+- 25 tests.
+
+**Step 2: reference construction of the re-solved subgame (KLUSS)** [P2]
+- Builds, from explicit histories, exactly which states are kept, which are
+  frozen, which neighbours stay unfrozen, and how extra root states are added
+  up to the target.
+- Checks that frozen parts cannot influence the solve.
+- 27 tests (52 cumulative).
+
+**Step 3: carrying the search across turns** [P3]
+- Persistent histories that keep our own private observations and moves, so
+  two different past situations are never merged.
+- Frozen blueprint snapshots; exact values and reach for the previous
+  strategy.
+- Rules for when solver state may be reused versus reset.
+- Check: a reused multi-turn solve gives the same values and Nash gap as
+  solving the same game from scratch.
+- The reviewer found and we fixed two bugs: double-counted reach when an
+  infoset spans ancestor and descendant, and mutable inputs changing a frozen
+  snapshot.
+- 22 tests (74 cumulative).
+
+**Step 4: gifts and the Resolve gadget** [P4]
+- Gift values from the old strategy's paths.
+- Alternate values for retained and new roots.
+- Per-infoset Resolve weights with correct chance conditioning.
+- The full play/exit gadget, solved by the independent oracle and matched.
+- 24 tests (98 cumulative).
+
+**Step 5: the Maxmargin gadget and the switch between gadgets** [P5]
+- Maxmargin as an explicit game where the opponent chooses the root.
+- Resolve and Maxmargin share one continuation tree.
+- The paper's continuous blend between them.
+- Fixed: stale gadget solutions being reused after the objective changed.
+- 26 tests (124 cumulative).
+
+**Step 6: purification and commit** [P6]
+- Use the last strategy iterate.
+- Wall-clock rules for which actions are "stable".
+- Exact mixing; move removed mass to the top action.
+- Seeded sampling.
+- A trace proving the move the solver proposes is the move sent to the
+  referee, with no later override.
+- 26 tests (150 cumulative; 153 after integration).
+
+**Step 7: fixing the native engine and wiring it into real chess** [P7]
+- Rust solver passes now:
+  - Freeze each player's strategy during a pass.
+  - Sum counterfactual advantages over all histories of a shared infoset
+    before one update. Before this, the result depended on which root was
+    visited first.
+  - Weight by opponent and chance reach only.
+  - Respect the subgame boundary.
+- New adapter that builds real information sets from the referee's private
+  observations; Resolve and Maxmargin learn their root policies.
+- Live session that carries the frozen blueprint between moves.
+- Experimental bot that sends the proposal straight to the wire (no safety
+  veto, opening book or fallback).
+- Evaluator corrected to the paper's leaf evaluation: Stockfish 14, one depth-1
+  multi-PV call on the parent, tanh(cp/600), pinned network. FoW-only moves
+  Stockfish cannot score are handled explicitly, not silently replaced by
+  material.
+- Both original upstream test failures pass in the new build.
+- Also fixed: a native bug where leaf values were always 0 because two
+  arguments were swapped.
+
+**Akshat's systems side** [K1–K4, milestones M0–M5]
+- *Baseline gate and benchmarks* [M0]: pinned build, replay benchmark,
+  parity matrix.
+- *Solver verification* [K1]:
+  - Full-width PCFR+ reference with Nash-gap measurement.
+  - Counterfactual-weighted solver pass.
+  - Exact-belief status reporting instead of silent truncation.
+  - A referee-based oracle for game mechanics.
+  - Seeded root sampling without replacement.
+- *Scoped solving and pruning* [K2]: counters for nodes inside/outside the
+  subgame; skip branches with zero counterfactual reach (partial pruning).
+- *Tree growth and Stockfish* [K3]: tests for expansion starvation; evaluator
+  semantics; a lean UCI client (3.2× faster per query, same values).
+- *Parallel search* [K4]: 1 solver thread + 2 expander threads as in the
+  paper, with the solver pass releasing Python's GIL.
+- *Storage* [M2]: stable node ids and remapping between turns, immutable
+  snapshots.
+- *Native exact belief:* advance 3.4× faster; became the default backend.
+- *Match runner* [M5]: colour-paired games, resumable.
+  - The improved Misty (with the corrected solver pass) vs the original Misty
+    scored 0.552 over 300 games, 95% interval 0.498–0.605: borderline
+    significant.
 
 ## 3. Bot design and methodology
 
@@ -288,7 +457,8 @@ Narrative arc in five phases, then the submission table.
    - king-safe prune fix;
    - tuning campaign up to 30 s and depth 4.
 4. **Obscuro parity (Dec 3–6):**
-   - P0 audit → P1–P6 reference oracles → P7 native integration;
+   - audit of Misty against the paper → exact reference implementations of each
+     mechanism → native fixes and chess integration (steps 0–7 at the end of §2);
    - local builds obscuro-v1 … v8, the systems work.
 5. **Improvements on top (Dec 7–11):**
    - opponent model, KL priors;
@@ -496,7 +666,7 @@ Report each as score, Elo, 95% CI, game count, and conditions.
   (e.g. rejected the watchdog and the post-hoc veto, chose top-weighted scoring, the
   transformer depth, the 5.5 s cap).
 - **How AI work was checked:**
-  - Independent reference oracles: P1–P6, 150+ tests; exact `Fraction` arithmetic;
+  - Independent exact reference implementations of each Obscuro mechanism, 150+ tests; exact `Fraction` arithmetic;
     recursive semantic reviews.
   - Differential tests: Rust belief vs Python reference, int8 vs fp32 model,
     copy-based vs in-place queries, filter vs step.
@@ -515,18 +685,23 @@ Report each as score, Elo, 95% CI, game count, and conditions.
 
 - **Jesus Caraballo:**
   - supervised and RL pipelines (CNNs, PPO, PSRO), Misty campaigns;
-  - Obscuro P0 audit and P1–P6 reference oracles (J1–J4: KLUSS, persistent
-    tree/blueprints, gifts and gadgets, purification/commit);
-  - native corrections and integration (P7);
+  - Obscuro parity, game-theory side: audit of Misty against the paper; exact
+    tiny-game solver; reference implementations of the re-solved subgame
+    (KLUSS), carry-over between turns, gifts and the Resolve/Maxmargin gadgets,
+    purification/commit;
+  - native solver fixes and the chess integration;
   - systems optimization (Rust tree, carryover, gVisor work);
   - tournament driver and time management;
   - opponent model (data, architecture, training, ONNX);
   - belief speed work and history-tree rewrite;
   - all arena submissions and loss analyses; report.
 - **Akshat (TODO surname):**
-  - K1–K4: baseline and solver verification, scoped solving / partial pruning
-    (`cf_pruned`, 300-game Misty comparison);
-  - one-sided GT-CFR and Stockfish evaluation, parallel solving and expansion;
+  - Obscuro parity, solver and systems side: pinned baseline and replay
+    benchmark; solver verification (full-width PCFR+ reference, Nash gap,
+    counterfactual-weighted pass); scoped solving and zero-reach partial
+    pruning; tree-growth/expansion tests and a 3.2× faster Stockfish client;
+    1 solver + 2 expander threads; stable node ids; match runner and the
+    300-game improved-vs-original Misty comparison (0.552);
   - the native Rust belief (`e5b3801`, `8036cbb`), parity matrix
     (`obscuro_akshat_results.md`); **TODO** other work.
 

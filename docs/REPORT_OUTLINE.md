@@ -114,6 +114,44 @@ Main sources: `docs/EXPERIMENT_HISTORY.md` (supervised), `docs/RL_EXPERIMENT_HIS
   - Paper ambiguities and our resolutions: `docs/obscuro_paper_decisions.md` (C.5
     leaves, C.1/Fig. 10 regime, C.8 sampling, first search).
 
+### What Misty already had from Obscuro, and what we had to add
+
+Source: the audit of Misty v1.6 at upstream commit 5ba2c31 against the paper
+(`docs/obscuro_parity.md`, "What the actual native v1.6 profile does" and the
+paper-to-code table), plus Akshat's measurements (`docs/obscuro_akshat_results.md`).
+"Partial" means the machinery existed but did not compute what the paper
+specifies.
+
+| Obscuro component (paper section) | Misty v1.6 as we found it | What we did |
+|---|---|---|
+| Belief over boards consistent with our observations (C.1) | **Had it**: Rust belief tracker, capped at 500,000 boards (silently approximate when capped). Uniform weights | Reported when the belief is exact vs capped. Made the native belief 3.4× faster. Added sampling at the cap, recovery and repair after a contradiction. Later: model weights and the shared history-tree storage |
+| Histories with our own observations and moves kept apart (B.1) | **Partial**: history hashing existed; new roots started with an empty history | Persistent histories with private observations and own moves, stable ids across turns |
+| Searching a sample of root boards, at least 256 (C.1) | **Partial**: uniform sampling without replacement, but **32 roots** | 256-root target. Retained histories first, then top up (not capped at the target). Later: fresh and model-weighted sampling |
+| Carry the previous search over to the next move (C.1) | **Machinery present but switched off** in v1.6 (`carryover_subtree=False`). Its "previous values" came from an evaluator fallback | Built real carry-over: the next turn's tree comes from the old tree, in Rust. Later capped at 5,000 histories for time |
+| Re-solve only the relevant part of the game: KLUSS (B.2, C.6) | **Partial / wrong**: the knowledge search mixed tree edges with infoset edges and used an off-by-one depth (≤ k+1, not < k). The keep-set only limited *expansion*; excluded nodes still got solver updates | Correct construction; excluded nodes cannot affect the solve |
+| Frozen blueprint, separate from solver state (B.2, C.1) | **Mismatch**: warm restarts kept regrets from a different subgame. Values were keyed by board placement, so two histories with one board overwrote each other | Immutable blueprint snapshots, per-infoset values and reach, explicit reset rules |
+| Reach gifts (C.2) | **Missing** (code comment deferred it; a global margin stood in) | Implemented. Native gift scale fixed (it was ~8× too small) |
+| Resolve gadget (C.3) | **Approximate**: a per-sampled-world follow/exit helper; only the root-probability formula matched the paper | The full gadget over opponent infosets, checked against the exact tiny-game solver |
+| Maxmargin gadget and the continuous switch (C.1, Fig. 10) | **Mismatch**: greedy worst-world weight and an optional hard switch | Explicit Maxmargin game sharing one continuation tree with Resolve, and the paper's continuous blend. The final bot replaces both with the KL gadget (from another team's results) |
+| Solver: predictive CFR+ over the subgame (C.7) | **Had a native PCFR+ core**, but each root visit updated a shared infoset immediately, so the result depended on root order | Full counterfactual passes: freeze, sum over all histories of an infoset, update once. Opponent and chance reach only. Full-width reference with Nash gap. Zero-reach partial pruning (C.6) |
+| Growing tree while solving: GT-CFR (C.4) | **Had expansion**, but capped at 2,000 expansions per move and single-threaded. A documented expansion-starvation defect | Uncapped growth to 1.5M nodes; starvation tests; 1 solver + 2 expander threads, solver releasing the GIL (paper Section 3.4). The search tree was rewritten in Rust |
+| Leaf values: Stockfish 14 depth-1 MultiPV, tanh(cp/600) (C.5) | **Partial**: Stockfish leaves, with scale 500, not pinned to SF14 or its network | SF14 with a pinned network, one parent call, scale 600. FoW-only moves handled explicitly. Later in-process and patched for the sandbox. Fixed a native bug where leaf values were always 0 (swapped arguments) |
+| Last-iterate strategy and purification at commit (C.7–C.8) | **Partial / mismatch**: renormalised removed mass instead of giving it to the top action; ignored stable actions beyond the 2nd rank; mixing off by default | Paper rule: top action plus up to two stable actions, removed mass to the top, seeded sample. Native commit (30 s → 0.03 s) |
+| Move sent = move the solver chose | **No**: Misty's own guards (material commit guard, catastrophe pruning) could override it. One guard caused certain king losses in 11 reproduced positions | The bot sends the solver's move; no veto, opening book or fallback |
+| Paper's compute scale: 5 s, ~1.07M nodes per move | Misty ran a 0.5 s solver with 32 roots | 1,369 → ~1.0–1.5M nodes per 5 s move (Mac); 834k in the 2-CPU gVisor sandbox |
+
+**Not from Obscuro at all, kept from Misty's own design and then removed or
+bypassed:** the material commit guard, adaptive catastrophe pruning, a
+"severity boost", opening-ply gadget rules and "win fast". The final bot
+does not use them.
+
+**Not in Obscuro, added by us:**
+- The transformer opponent model weighting the belief.
+- Model-weighted root sampling and the KL gadget prior.
+- Belief prefetch during the opponent's turn.
+- History-tree belief storage.
+- Arena time management.
+
 ### Obscuro parity work, spelled out (use this wording in the report, not the internal labels)
 
 The repo uses short internal labels: P0–P7 were Jesus's stages, K1–K4 were
